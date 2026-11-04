@@ -112,7 +112,7 @@ the `secret.*` rules from gitleaks' Apache-2.0 set; author the Unicode/token rul
 ```
 ioguard scan [--direction input|output] [--policy <file>] [--format json] [--enable cat,cat] [--locale <bcp47>]
   reads stdin, writes the Contract-A JSON to stdout.
-  exit: 0 allow · 10 warn · 20 block · >100 error.
+  exit: 0 allow · 10 warn · 20 block (also every error: fail-closed, JSON verdict block).
 ioguard redact ...   # (optional) emit the input with findings replaced by [REDACTED:<rule_id>]
 ioguard rules        # list active rules
 ioguard version

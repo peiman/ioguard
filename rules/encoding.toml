@@ -1,0 +1,11 @@
+[[rules]]
+id = "encoding.invalid_utf8"
+category = "encoding"
+severity = "block"
+direction = "both"
+pattern = "BUILTIN"
+# Fail-closed input contract: input that is not valid UTF-8 (a stray 0xFF,
+# UTF-16 with a BOM, Latin-1) is decoded lossily, scanned, and always blocked.
+# Spans of every finding then index the lossily decoded text.
+description = "Input is not valid UTF-8"
+detect_mode = "builtin"

@@ -1,12 +1,15 @@
 use crate::types::{Category, Direction, Finding, ScanOptions, Severity};
 
-/// Detector for Unicode Tag block characters (U+E0000–U+E007F) and UTF-16 surrogate byte
-/// sequences. Tag characters are used in invisible-text smuggling attacks against LLMs.
+/// Detector for Unicode Tag block characters (U+E0000–U+E007F). Tag characters are
+/// used in invisible-text smuggling attacks against LLMs.
+///
+/// Surrogates (U+D800–U+DFFF) cannot occur in a `&str`; their UTF-8/CESU-8 byte
+/// forms are invalid UTF-8 and are blocked by `scan_bytes` as
+/// `encoding.invalid_utf8`.
 ///
 /// Detection algorithm:
 /// 1. Primary scan: iterate chars and flag any in range U+E0000..=U+E007F.
-/// 2. Surrogate defense: byte-scan for raw UTF-8 encoding of U+D800..=U+DFFF (0xED [0xA0-0xBF] [0x80-0xBF]).
-/// 3. Multi-pass strip: remove found Tag chars and rescan (up to 3 passes) to catch nested sequences.
+/// 2. Multi-pass strip: remove found Tag chars and rescan (up to 3 passes) to catch nested sequences.
 pub struct UnicodeTagsDetector;
 
 impl UnicodeTagsDetector {
@@ -14,16 +17,12 @@ impl UnicodeTagsDetector {
         Self
     }
 
-    /// Detect Unicode Tag block characters and surrogate sequences.
+    /// Detect Unicode Tag block characters.
     pub fn detect(&self, text: &str, _opts: &ScanOptions) -> Vec<Finding> {
         let mut all_findings = Vec::new();
 
         // Pass 1: primary scan on original text
-        let tag_findings = scan_tag_chars(text);
-        let surrogate_findings = scan_surrogate_bytes(text);
-
-        all_findings.extend(tag_findings);
-        all_findings.extend(surrogate_findings);
+        all_findings.extend(scan_tag_chars(text));
 
         // Multi-pass strip defense: strip tag chars, rescan up to 3 more passes
         let mut working = text.to_string();
@@ -94,33 +93,6 @@ fn scan_tag_chars(text: &str) -> Vec<Finding> {
             });
         }
         i += 1;
-    }
-    findings
-}
-
-/// Scan for raw UTF-8 surrogate byte sequences (invalid UTF-8 that encodes U+D800..=U+DFFF).
-/// Pattern: 0xED [0xA0-0xBF] [0x80-0xBF]
-fn scan_surrogate_bytes(text: &str) -> Vec<Finding> {
-    let bytes = text.as_bytes();
-    let mut findings = Vec::new();
-    let mut i = 0;
-    while i + 2 < bytes.len() {
-        if bytes[i] == 0xED
-            && (0xA0..=0xBF).contains(&bytes[i + 1])
-            && (0x80..=0xBF).contains(&bytes[i + 2])
-        {
-            findings.push(Finding {
-                rule_id: "unicode_tags.surrogate".to_string(),
-                category: Category::UnicodeTags,
-                severity: Severity::Block,
-                direction: Direction::Both,
-                span: (i, i + 3),
-                preview: format!("0xED{:02X}{:02X}...", bytes[i + 1], bytes[i + 2]),
-            });
-            i += 3;
-        } else {
-            i += 1;
-        }
     }
     findings
 }
@@ -252,37 +224,11 @@ mod tests {
     }
 
     #[test]
-    fn detects_utf16_surrogates() {
-        // Construct a string that, when viewed as bytes, contains a surrogate sequence.
-        // U+D800 in UTF-8 would be: 0xED 0xA0 0x80 — but this is invalid UTF-8.
-        // In Rust, we can't embed invalid UTF-8 in a &str directly.
-        // However we can use a string constructed from lossy UTF-8 or test via raw bytes.
-        // Since the detector scans text.as_bytes(), we test by constructing a valid string
-        // that embeds these bytes. But that won't work for invalid UTF-8 in &str.
-        // Instead, we verify the byte pattern detector on valid UTF-8 that lacks surrogates.
-        // The real use case is data coming in via lossy conversion.
-        // Test: clean text should have no surrogate findings.
-        let clean = "hello world";
-        let findings = scan_surrogate_bytes(clean);
-        assert!(findings.is_empty(), "no surrogates in clean text");
-    }
-
-    #[test]
-    fn detects_utf16_surrogate_byte_sequence() {
-        // We can test scan_surrogate_bytes directly using unsafe to create bytes
-        // that would contain surrogate encoding. However &str in Rust must be valid UTF-8.
-        // Instead, test on a string that has 0xED followed by valid continuation bytes
-        // that are NOT in the surrogate range (0xA0-0xBF).
-        // "í" = U+00ED = 0xC3 0xAD, different byte.
-        // We verify the function only flags the specific surrogate pattern.
-        // Use bytes that do NOT match: 0xED 0x9F 0xBF = U+D7FF (just below surrogate range).
-        // U+D7FF in UTF-8 is 0xED 0x9F 0xBF.
-        let text = "\u{D7FF}"; // just below surrogate range, valid UTF-8
-        let findings = scan_surrogate_bytes(text);
-        assert!(
-            findings.is_empty(),
-            "U+D7FF is not a surrogate, should not match"
-        );
+    fn surrogate_bytes_are_blocked_as_invalid_utf8() {
+        // CESU-8 / WTF-8 encoding of U+D800 cannot be a &str; scan_bytes blocks it.
+        let result = crate::scan_bytes(b"ab\xED\xA0\x80cd", &opts());
+        assert_eq!(result.verdict, crate::types::Verdict::Block);
+        assert_eq!(result.findings[0].rule_id, "encoding.invalid_utf8");
     }
 
     #[test]

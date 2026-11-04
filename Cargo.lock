@@ -419,7 +419,7 @@ checksum = "c8fae54786f62fb2918dcfae3d568594e50eb9b5c25bf04371af6fe7516452fb"
 
 [[package]]
 name = "ioguard-cli"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "assert_cmd",
  "clap",
@@ -430,7 +430,7 @@ dependencies = [
 
 [[package]]
 name = "ioguard-core"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "icu_properties",
  "icu_properties_data",
@@ -445,7 +445,7 @@ dependencies = [
 
 [[package]]
 name = "ioguard-ffi"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "cbindgen",
  "ioguard-core",

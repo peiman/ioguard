@@ -6,12 +6,15 @@ use crate::types::{Category, Direction, Finding, ScanOptions, Severity};
 /// Flagged codepoints (12 total):
 /// - U+202A (LRE), U+202B (RLE), U+202C (PDF), U+202D (LRO), U+202E (RLO)
 /// - U+2066 (LRI), U+2067 (RLI), U+2068 (FSI), U+2069 (PDI)
-/// - U+200E (LRM), U+200F (RLM)
+/// - U+200E (LRM), U+200F (RLM), U+061C (ALM)
 ///
 /// RTL locale exemption: when `ScanOptions.locale` has a BCP-47 primary language
 /// subtag that exactly matches an RTL language (ar, arc, ckb, dv, fa, ha, he, iw,
-/// ji, ps, sd, ug, ur, yi), bidi controls are NOT flagged (they are legitimate
-/// in RTL text). Script subtags (4-alpha in canonical BCP-47 position per RFC 5646)
+/// ji, ps, sd, ug, ur, yi), the marks LRM/RLM/ALM and *balanced* isolates
+/// (an LRI/RLI/FSI closed by a PDI on the same line) are NOT flagged — they
+/// are legitimate in RTL text. Embeddings and overrides (U+202A–U+202E) and
+/// unbalanced isolates are still flagged: they reorder text and are the
+/// Trojan-Source vector in any locale. Script subtags (4-alpha in canonical BCP-47 position per RFC 5646)
 /// take precedence: RTL scripts Arab/Hebr/Syrc/Thaa/Nkoo/Mand/Adlm/Samr exempt;
 /// all other scripts (including LTR Tfng/Latn/Cyrl/…) do NOT exempt. Note that
 /// Tifinagh (Tfng) is LTR in modern Unicode/CLDR and is NOT in the RTL set.
@@ -24,14 +27,20 @@ impl BidiDetector {
 
     /// Detect bidirectional control characters in the given text.
     pub fn detect(&self, text: &str, opts: &ScanOptions) -> Vec<Finding> {
-        if is_rtl_locale(&opts.locale) {
-            return vec![];
-        }
+        let rtl = is_rtl_locale(&opts.locale);
+        let balanced = if rtl {
+            balanced_isolates(text)
+        } else {
+            Vec::new()
+        };
 
         let mut findings = Vec::new();
 
         for (byte_pos, ch) in text.char_indices() {
-            if is_bidi_control(ch) {
+            let exempt = rtl
+                && (matches!(ch, '\u{200E}' | '\u{200F}' | '\u{061C}')
+                    || balanced.binary_search(&byte_pos).is_ok());
+            if is_bidi_control(ch) && !exempt {
                 let end = byte_pos + ch.len_utf8();
                 findings.push(Finding {
                     rule_id: "bidi.control_char".to_string(),
@@ -69,7 +78,30 @@ fn is_bidi_control(ch: char) -> bool {
         | '\u{2067}'  // RLI (Right-to-Left Isolate)
         | '\u{2068}'  // FSI (First Strong Isolate)
         | '\u{2069}' // PDI (Pop Directional Isolate)
+        | '\u{061C}' // ALM (Arabic Letter Mark)
     )
+}
+
+/// Byte offsets (sorted) of isolate initiators (LRI/RLI/FSI) and PDIs that
+/// pair up on the same line. Unmatched ones are left out (and get flagged).
+fn balanced_isolates(text: &str) -> Vec<usize> {
+    let mut balanced = Vec::new();
+    let mut open: Vec<usize> = Vec::new();
+    for (i, ch) in text.char_indices() {
+        match ch {
+            '\u{2066}' | '\u{2067}' | '\u{2068}' => open.push(i),
+            '\u{2069}' => {
+                if let Some(start) = open.pop() {
+                    balanced.push(start);
+                    balanced.push(i);
+                }
+            }
+            '\n' | '\r' | '\u{2029}' => open.clear(),
+            _ => {}
+        }
+    }
+    balanced.sort_unstable();
+    balanced
 }
 
 /// Returns true when the locale indicates an RTL writing direction.
@@ -404,7 +436,7 @@ mod tests {
 
     #[test]
     fn allows_rtl_locale_ar() {
-        let text = "hello\u{202E}world";
+        let text = "hello\u{200F}world";
         let findings = detector().detect(text, &opts_with_locale("ar-SA"));
         assert!(
             findings.is_empty(),
@@ -415,7 +447,7 @@ mod tests {
 
     #[test]
     fn allows_rtl_locale_he() {
-        let text = "hello\u{202E}world";
+        let text = "hello\u{200F}world";
         let findings = detector().detect(text, &opts_with_locale("he"));
         assert!(
             findings.is_empty(),
@@ -425,7 +457,7 @@ mod tests {
 
     #[test]
     fn allows_rtl_locale_fa() {
-        let text = "hello\u{202E}world";
+        let text = "hello\u{200F}world";
         let findings = detector().detect(text, &opts_with_locale("fa"));
         assert!(
             findings.is_empty(),
@@ -435,7 +467,7 @@ mod tests {
 
     #[test]
     fn allows_rtl_locale_ur() {
-        let text = "hello\u{202E}world";
+        let text = "hello\u{200F}world";
         let findings = detector().detect(text, &opts_with_locale("ur"));
         assert!(
             findings.is_empty(),
@@ -561,7 +593,7 @@ mod tests {
 
     #[test]
     fn allows_rtl_locale_arc() {
-        let text = "hello\u{202E}world";
+        let text = "hello\u{200F}world";
         let findings = detector().detect(text, &opts_with_locale("arc"));
         assert!(
             findings.is_empty(),
@@ -571,7 +603,7 @@ mod tests {
 
     #[test]
     fn allows_rtl_locale_ckb() {
-        let text = "hello\u{202E}world";
+        let text = "hello\u{200F}world";
         let findings = detector().detect(text, &opts_with_locale("ckb"));
         assert!(
             findings.is_empty(),
@@ -581,7 +613,7 @@ mod tests {
 
     #[test]
     fn allows_rtl_locale_dv() {
-        let text = "hello\u{202E}world";
+        let text = "hello\u{200F}world";
         let findings = detector().detect(text, &opts_with_locale("dv"));
         assert!(
             findings.is_empty(),
@@ -591,7 +623,7 @@ mod tests {
 
     #[test]
     fn allows_rtl_locale_ha() {
-        let text = "hello\u{202E}world";
+        let text = "hello\u{200F}world";
         let findings = detector().detect(text, &opts_with_locale("ha"));
         assert!(
             findings.is_empty(),
@@ -601,7 +633,7 @@ mod tests {
 
     #[test]
     fn allows_rtl_locale_iw() {
-        let text = "hello\u{202E}world";
+        let text = "hello\u{200F}world";
         let findings = detector().detect(text, &opts_with_locale("iw"));
         assert!(
             findings.is_empty(),
@@ -611,7 +643,7 @@ mod tests {
 
     #[test]
     fn allows_rtl_locale_ji() {
-        let text = "hello\u{202E}world";
+        let text = "hello\u{200F}world";
         let findings = detector().detect(text, &opts_with_locale("ji"));
         assert!(
             findings.is_empty(),
@@ -621,7 +653,7 @@ mod tests {
 
     #[test]
     fn allows_rtl_locale_ps() {
-        let text = "hello\u{202E}world";
+        let text = "hello\u{200F}world";
         let findings = detector().detect(text, &opts_with_locale("ps"));
         assert!(
             findings.is_empty(),
@@ -631,7 +663,7 @@ mod tests {
 
     #[test]
     fn allows_rtl_locale_sd() {
-        let text = "hello\u{202E}world";
+        let text = "hello\u{200F}world";
         let findings = detector().detect(text, &opts_with_locale("sd"));
         assert!(
             findings.is_empty(),
@@ -641,7 +673,7 @@ mod tests {
 
     #[test]
     fn allows_rtl_locale_ug() {
-        let text = "hello\u{202E}world";
+        let text = "hello\u{200F}world";
         let findings = detector().detect(text, &opts_with_locale("ug"));
         assert!(
             findings.is_empty(),
@@ -651,7 +683,7 @@ mod tests {
 
     #[test]
     fn allows_rtl_locale_yi() {
-        let text = "hello\u{202E}world";
+        let text = "hello\u{200F}world";
         let findings = detector().detect(text, &opts_with_locale("yi"));
         assert!(
             findings.is_empty(),
@@ -663,7 +695,7 @@ mod tests {
 
     #[test]
     fn allows_rtl_locale_ar_with_subtag() {
-        let text = "hello\u{202E}world";
+        let text = "hello\u{200F}world";
         let findings = detector().detect(text, &opts_with_locale("ar-EG"));
         assert!(
             findings.is_empty(),
@@ -673,7 +705,7 @@ mod tests {
 
     #[test]
     fn allows_rtl_locale_fa_underscore_subtag() {
-        let text = "hello\u{202E}world";
+        let text = "hello\u{200F}world";
         let findings = detector().detect(text, &opts_with_locale("fa_IR"));
         assert!(
             findings.is_empty(),
@@ -733,7 +765,7 @@ mod tests {
     #[test]
     fn allows_bidi_with_ar_arab_locale() {
         // ar-Arab = Arabic in Arabic script = RTL — must exempt
-        let text = "invoice_\u{202E}fdp.exe";
+        let text = "invoice_\u{200F}fdp.exe";
         let findings = detector().detect(text, &opts_with_locale("ar-Arab"));
         assert!(
             findings.is_empty(),
@@ -756,7 +788,7 @@ mod tests {
     #[test]
     fn allows_bidi_with_ar_no_script() {
         // ar (no script subtag) — existing behavior preserved: exempt
-        let text = "hello\u{202E}world";
+        let text = "hello\u{200F}world";
         let findings = detector().detect(text, &opts_with_locale("ar"));
         assert!(
             findings.is_empty(),
@@ -768,7 +800,7 @@ mod tests {
     #[test]
     fn allows_bidi_with_ar_sa() {
         // ar-SA (region subtag, 2 chars) — existing behavior preserved: exempt
-        let text = "hello\u{202E}world";
+        let text = "hello\u{200F}world";
         let findings = detector().detect(text, &opts_with_locale("ar-SA"));
         assert!(
             findings.is_empty(),
@@ -836,7 +868,7 @@ mod tests {
     #[test]
     fn allows_bidi_pa_arab() {
         // Bug A: pa not in RTL lang list → short-circuits to false, never checks Arab script
-        let text = "invoice_\u{202E}fdp.exe";
+        let text = "invoice_\u{200F}fdp.exe";
         let findings = detector().detect(text, &opts_with_locale("pa-Arab"));
         assert!(
             findings.is_empty(),
@@ -847,7 +879,7 @@ mod tests {
 
     #[test]
     fn allows_bidi_ks_arab() {
-        let text = "invoice_\u{202E}fdp.exe";
+        let text = "invoice_\u{200F}fdp.exe";
         let findings = detector().detect(text, &opts_with_locale("ks-Arab"));
         assert!(
             findings.is_empty(),
@@ -858,7 +890,7 @@ mod tests {
 
     #[test]
     fn allows_bidi_uz_arab() {
-        let text = "invoice_\u{202E}fdp.exe";
+        let text = "invoice_\u{200F}fdp.exe";
         let findings = detector().detect(text, &opts_with_locale("uz-Arab"));
         assert!(
             findings.is_empty(),
@@ -869,7 +901,7 @@ mod tests {
 
     #[test]
     fn allows_bidi_ku_arab() {
-        let text = "invoice_\u{202E}fdp.exe";
+        let text = "invoice_\u{200F}fdp.exe";
         let findings = detector().detect(text, &opts_with_locale("ku-Arab"));
         assert!(
             findings.is_empty(),
@@ -881,7 +913,7 @@ mod tests {
     #[test]
     fn allows_bidi_en_syrc() {
         // Syriac script = RTL regardless of primary language
-        let text = "invoice_\u{202E}fdp.exe";
+        let text = "invoice_\u{200F}fdp.exe";
         let findings = detector().detect(text, &opts_with_locale("en-Syrc"));
         assert!(
             findings.is_empty(),
@@ -892,7 +924,7 @@ mod tests {
 
     #[test]
     fn allows_bidi_fr_thaa() {
-        let text = "invoice_\u{202E}fdp.exe";
+        let text = "invoice_\u{200F}fdp.exe";
         let findings = detector().detect(text, &opts_with_locale("fr-Thaa"));
         assert!(
             findings.is_empty(),
@@ -903,7 +935,7 @@ mod tests {
 
     #[test]
     fn allows_bidi_de_hebr() {
-        let text = "invoice_\u{202E}fdp.exe";
+        let text = "invoice_\u{200F}fdp.exe";
         let findings = detector().detect(text, &opts_with_locale("de-Hebr"));
         assert!(
             findings.is_empty(),
@@ -915,7 +947,7 @@ mod tests {
     #[test]
     fn allows_bidi_ar_non_ascii_junk() {
         // "Lätn" has non-ASCII ä → not valid script → rejected → falls back to "ar" (RTL) → allow
-        let text = "invoice_\u{202E}fdp.exe";
+        let text = "invoice_\u{200F}fdp.exe";
         let findings = detector().detect(text, &opts_with_locale("ar-L\u{00E4}tn"));
         assert!(
             findings.is_empty(),
@@ -927,7 +959,7 @@ mod tests {
     #[test]
     fn allows_bidi_ar_whitespace_junk() {
         // 4 spaces → not valid script → rejected → falls back to "ar" (RTL) → allow
-        let text = "invoice_\u{202E}fdp.exe";
+        let text = "invoice_\u{200F}fdp.exe";
         let findings = detector().detect(text, &opts_with_locale("ar-    "));
         assert!(
             findings.is_empty(),
@@ -939,7 +971,7 @@ mod tests {
     #[test]
     fn allows_bidi_ar_digit_junk() {
         // "1234" → digits → not valid script → rejected → falls back to "ar" (RTL) → allow
-        let text = "invoice_\u{202E}fdp.exe";
+        let text = "invoice_\u{200F}fdp.exe";
         let findings = detector().detect(text, &opts_with_locale("ar-1234"));
         assert!(
             findings.is_empty(),
@@ -1011,7 +1043,7 @@ mod tests {
     fn still_allows_canonical_script_subtag_ar_arab() {
         // ar-Arab: Arab IS in canonical position (directly after primary 'ar')
         // Must still exempt bidi controls — existing correct behavior preserved
-        let text = "invoice\u{202E}fdp.exe";
+        let text = "invoice\u{200F}fdp.exe";
         let findings = detector().detect(text, &opts_with_locale("ar-Arab"));
         assert!(
             findings.is_empty(),
@@ -1086,7 +1118,7 @@ mod tests {
     fn still_allows_canonical_en_syrc() {
         // en-Syrc: Syrc is in canonical position (directly after primary 'en')
         // Must still exempt bidi controls — existing correct behavior preserved
-        let text = "invoice\u{202E}fdp.exe";
+        let text = "invoice\u{200F}fdp.exe";
         let findings = detector().detect(text, &opts_with_locale("en-Syrc"));
         assert!(
             findings.is_empty(),
@@ -1203,7 +1235,7 @@ mod tests {
     fn still_allows_en_arab_after_extlang_canonical() {
         // en-cmn-Arab: "cmn" is a valid extlang (3-alpha) → extlang seen → "Arab" still in
         // canonical script position (after extlang, before region). Must still exempt.
-        let text = "invoice\u{202E}fdp.exe";
+        let text = "invoice\u{200F}fdp.exe";
         let findings = detector().detect(text, &opts_with_locale("en-cmn-Arab"));
         assert!(
             findings.is_empty(),
@@ -1215,7 +1247,7 @@ mod tests {
     #[test]
     fn still_allows_en_arab_canonical_no_region() {
         // en-Arab: "Arab" is directly after primary "en" — canonical script position → RTL
-        let text = "invoice\u{202E}fdp.exe";
+        let text = "invoice\u{200F}fdp.exe";
         let findings = detector().detect(text, &opts_with_locale("en-Arab"));
         assert!(
             findings.is_empty(),
@@ -1227,7 +1259,7 @@ mod tests {
     #[test]
     fn still_allows_en_arab_us_canonical_with_region() {
         // en-Arab-US: "Arab" is in canonical position (position 2, before region "US") → RTL
-        let text = "invoice\u{202E}fdp.exe";
+        let text = "invoice\u{200F}fdp.exe";
         let findings = detector().detect(text, &opts_with_locale("en-Arab-US"));
         assert!(
             findings.is_empty(),
@@ -1239,7 +1271,7 @@ mod tests {
     #[test]
     fn still_allows_ar_sa_no_script() {
         // ar-SA: "SA" is 2 chars (region), no script subtag — falls back to primary "ar" RTL
-        let text = "invoice\u{202E}fdp.exe";
+        let text = "invoice\u{200F}fdp.exe";
         let findings = detector().detect(text, &opts_with_locale("ar-SA"));
         assert!(
             findings.is_empty(),
@@ -1287,5 +1319,57 @@ mod tests {
             "ar-Tfng (Tifinagh = LTR, script overrides language) must block bidi controls, got: {:?}",
             findings
         );
+    }
+
+    // ── Round 2: RTL locales exempt only marks and balanced isolates ────────
+
+    #[test]
+    fn rtl_locale_still_blocks_embeddings_and_overrides() {
+        for c in ['\u{202A}', '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}'] {
+            let text = format!("invoice_{c}fdp.exe");
+            let findings = detector().detect(&text, &opts_with_locale("ar"));
+            assert_eq!(
+                findings.len(),
+                1,
+                "U+{:04X} under ar: {findings:?}",
+                c as u32
+            );
+        }
+    }
+
+    #[test]
+    fn rtl_locale_allows_marks() {
+        for c in ['\u{200E}', '\u{200F}', '\u{061C}'] {
+            let text = format!("abc{c}def");
+            let findings = detector().detect(&text, &opts_with_locale("he_IL.UTF-8"));
+            assert!(findings.is_empty(), "U+{:04X}: {findings:?}", c as u32);
+        }
+    }
+
+    #[test]
+    fn rtl_locale_allows_balanced_isolates() {
+        let text =
+            "\u{645}\u{62B}\u{627}\u{644} \u{2067}abc\u{2069} \u{2068}x\u{2066}y\u{2069}\u{2069}";
+        let findings = detector().detect(text, &opts_with_locale("fa"));
+        assert!(findings.is_empty(), "{findings:?}");
+    }
+
+    #[test]
+    fn rtl_locale_blocks_unbalanced_isolates() {
+        for (text, n) in [
+            ("a\u{2067}b", 1),
+            ("a\u{2069}b", 1),
+            ("a\u{2066}b\nc\u{2069}", 2),
+        ] {
+            let findings = detector().detect(text, &opts_with_locale("ar"));
+            assert_eq!(findings.len(), n, "{text:?}: {findings:?}");
+        }
+    }
+
+    #[test]
+    fn arabic_letter_mark_is_a_bidi_control_without_rtl_locale() {
+        let findings = detector().detect("hid\u{061C}den", &opts());
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].rule_id, "bidi.control_char");
     }
 }

@@ -22,11 +22,14 @@
  * A heap-allocated NUL-terminated JSON string (Contract-A schema). Ownership
  * transfers to the caller, who **MUST** free it via [`ioguard_free`].
  *
- * Error conventions:
- * - NULL `text` → returns `{"error":"null input pointer"}` (caller must free)
- * - Invalid UTF-8 → returns `{"error":"invalid utf-8 input"}` (caller must free)
- * - Caught panic → returns NULL (nothing to free)
- * - Serialization failure → returns `{"error":"serialization failed"}` (caller must free)
+ * Fail-closed conventions — every error carries `"verdict":"block"`:
+ * - Invalid UTF-8 → scanned after lossy decoding, plus an
+ *   `encoding.invalid_utf8` Block finding
+ * - NULL `text` with `len == 0` is the empty input (scanned, normally allow)
+ * - NULL `text` with `len > 0`, unknown category name in `opts_json`, caught panic, or
+ *   serialization failure → `{"verdict":"block","findings":[],"stats":{…},"error":"…"}`
+ * - NULL is returned only if the response itself cannot be allocated;
+ *   callers must treat NULL as block.
  *
  * # Safety
  * - `text` must be NULL or point to at least `len` readable bytes.

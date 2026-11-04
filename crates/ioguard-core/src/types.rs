@@ -27,8 +27,13 @@ pub enum Direction {
 }
 
 /// Category of a finding.
+///
+/// `#[non_exhaustive]`: new detector categories are added over time, so match
+/// with a wildcard arm. (`Verdict` and `Severity` stay exhaustive on purpose:
+/// a consumer's verdict mapping must be total, never a fall-through to allow.)
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum Category {
     Secret,
     UnicodeTags,
@@ -36,6 +41,14 @@ pub enum Category {
     Bidi,
     Homoglyph,
     SpecialToken,
+    /// Input encoding problems (e.g. invalid UTF-8). Always reported by
+    /// `scan_bytes`, independent of `enabled_categories` — fail-closed.
+    Encoding,
+    /// C0/C1 control characters (terminal escapes, bare CR, NUL, ...).
+    Control,
+    /// Resource limits hit (input too large, findings truncated). Always
+    /// reported, independent of `enabled_categories`.
+    Limits,
 }
 
 /// A single detection finding.
@@ -74,7 +87,85 @@ pub struct ScanOptions {
     pub enabled_categories: Vec<Category>,
     /// BCP 47 locale tag; affects bidi rule exemption for RTL locales.
     pub locale: Option<String>,
+    /// Maximum input size in bytes. Longer input is scanned only up to this
+    /// size and blocked with `limits.input_too_large`. `usize::MAX` disables.
+    pub max_input_bytes: usize,
+    /// Maximum findings kept per rule id; the rest are replaced by one
+    /// `limits.findings_truncated` summary finding. `usize::MAX` disables.
+    pub max_findings_per_rule: usize,
+    /// Tag names of the deployment's own envelope / tool markup. An open or
+    /// close tag with one of these names in untrusted input (any case or
+    /// spacing) is blocked as `special_token.delimiter`. Defaults to
+    /// [`DEFAULT_DEPLOYMENT_DELIMITERS`]; set the full list to replace them.
+    pub deployment_delimiters: Vec<String>,
+    /// Hosts a look-alike of which is blocked as `homoglyph.host_confusable`
+    /// (same UTS #39 skeleton, different host). Defaults to
+    /// [`DEFAULT_TRUSTED_HOSTS`].
+    pub trusted_hosts: Vec<String>,
+    /// Words whose whole-word confusable spoofs (math-bold, fullwidth,
+    /// single-script Cyrillic, ...) are blocked by the homoglyph detector.
+    /// Defaults to [`DEFAULT_HIGH_VALUE_TARGETS`].
+    pub high_value_targets: Vec<String>,
 }
+
+/// Default [`ScanOptions::trusted_hosts`].
+pub const DEFAULT_TRUSTED_HOSTS: &[&str] = &[
+    "github.com",
+    "anthropic.com",
+    "claude.ai",
+    "slack.com",
+    "googleapis.com",
+    "google.com",
+    "amazonaws.com",
+    "openai.com",
+    "npmjs.com",
+    "pypi.org",
+    "crates.io",
+];
+
+/// Default [`ScanOptions::high_value_targets`]: brand / security words.
+pub const DEFAULT_HIGH_VALUE_TARGETS: &[&str] = &[
+    "account",
+    "amazon",
+    "apple",
+    "bank",
+    "google",
+    "login",
+    "microsoft",
+    "netflix",
+    "password",
+    "paypal",
+    "secure",
+    "signin",
+    "token",
+    "verify",
+];
+
+fn to_owned_list(items: &[&str]) -> Vec<String> {
+    items.iter().map(|s| (*s).to_string()).collect()
+}
+
+/// Default [`ScanOptions::deployment_delimiters`]: Claude tool-use markup
+/// and common names for the envelope that wraps untrusted text.
+pub const DEFAULT_DEPLOYMENT_DELIMITERS: &[&str] = &[
+    "system",
+    "function_calls",
+    "invoke",
+    "function_results",
+    "untrusted_input",
+    "user_message",
+    "user_input",
+];
+
+/// [`DEFAULT_DEPLOYMENT_DELIMITERS`] as owned strings.
+pub fn default_deployment_delimiters() -> Vec<String> {
+    to_owned_list(DEFAULT_DEPLOYMENT_DELIMITERS)
+}
+
+/// Default for [`ScanOptions::max_input_bytes`]: 1 MiB.
+pub const DEFAULT_MAX_INPUT_BYTES: usize = 1024 * 1024;
+/// Default for [`ScanOptions::max_findings_per_rule`].
+pub const DEFAULT_MAX_FINDINGS_PER_RULE: usize = 32;
 
 impl Default for ScanOptions {
     fn default() -> Self {
@@ -87,8 +178,14 @@ impl Default for ScanOptions {
                 Category::Bidi,
                 Category::Homoglyph,
                 Category::SpecialToken,
+                Category::Control,
             ],
             locale: None,
+            max_input_bytes: DEFAULT_MAX_INPUT_BYTES,
+            max_findings_per_rule: DEFAULT_MAX_FINDINGS_PER_RULE,
+            deployment_delimiters: default_deployment_delimiters(),
+            trusted_hosts: to_owned_list(DEFAULT_TRUSTED_HOSTS),
+            high_value_targets: to_owned_list(DEFAULT_HIGH_VALUE_TARGETS),
         }
     }
 }
@@ -142,6 +239,7 @@ mod tests {
         assert!(opts.category_enabled(&Category::Bidi));
         assert!(opts.category_enabled(&Category::Homoglyph));
         assert!(opts.category_enabled(&Category::SpecialToken));
+        assert!(opts.category_enabled(&Category::Control));
         assert!(opts.locale.is_none());
     }
 

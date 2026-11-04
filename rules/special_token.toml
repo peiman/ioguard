@@ -4,7 +4,7 @@ category = "special_token"
 severity = "block"
 direction = "input"
 pattern = "BUILTIN"
-description = "ChatML control tokens (<|im_start|>, <|im_end|>, <|endoftext|>, <|system|>, <|user|>, <|assistant|>) — model turn-hijacking risk."
+description = "ChatML-style <|NAME|> control tokens (<|im_start|>, <|eot_id|>, ...), whitespace-tolerant — model turn-hijacking risk."
 detect_mode = "builtin"
 
 [[rules]]
@@ -13,7 +13,7 @@ category = "special_token"
 severity = "block"
 direction = "input"
 pattern = "BUILTIN"
-description = "LLM instruction markers ([INST], [/INST], <<SYS>>, <</SYS>>, <s>, </s>, <tool_call>, >>SYSTEM<<, >>USER<<, >>ASSISTANT<<) — model turn-hijacking risk."
+description = "LLM instruction / tool markers ([INST], [/INST], <<SYS>>, <</SYS>>, <tool_call>, [TOOL_CALLS], >>SYSTEM<<, ...) — model turn-hijacking risk."
 detect_mode = "builtin"
 
 [[rules]]
@@ -22,5 +22,50 @@ category = "special_token"
 severity = "block"
 direction = "input"
 pattern = "BUILTIN"
-description = "Conversational turn markers (Human:, Assistant:, System:) at line start — injection turn-hijacking risk."
+description = "Human:/Assistant: turn markers (line start: any case, markdown-tolerant; mid-line: canonical case) and H: at text start or after a blank line — injection turn-hijacking risk."
+detect_mode = "builtin"
+
+[[rules]]
+id = "special_token.short_turn_marker"
+category = "special_token"
+severity = "warn"
+direction = "input"
+pattern = "BUILTIN"
+description = "A: after a blank line — the short assistant turn marker, but also an FAQ answer label (warn)."
+detect_mode = "builtin"
+
+[[rules]]
+id = "special_token.system_marker"
+category = "special_token"
+severity = "warn"
+direction = "input"
+pattern = "BUILTIN"
+description = "System: marker — a forged system turn, but also an ordinary log/status prefix (warn)."
+detect_mode = "builtin"
+
+[[rules]]
+id = "special_token.bos_eos"
+category = "special_token"
+severity = "warn"
+direction = "input"
+pattern = "BUILTIN"
+description = "<s> / </s> — Llama/Mistral BOS/EOS tokens, but also HTML strikethrough (warn)."
+detect_mode = "builtin"
+
+[[rules]]
+id = "special_token.delimiter"
+category = "special_token"
+severity = "block"
+direction = "input"
+pattern = "BUILTIN"
+description = "An open/close tag of the deployment's own envelope or tool markup (ScanOptions.deployment_delimiters), any case or spacing — envelope escape risk."
+detect_mode = "builtin"
+
+[[rules]]
+id = "special_token.delimiter_config_invalid"
+category = "special_token"
+severity = "block"
+direction = "input"
+pattern = "BUILTIN"
+description = "ScanOptions.deployment_delimiters could not be used (too many names, too large, or does not compile): the scan fails closed."
 detect_mode = "builtin"

@@ -1,0 +1,1 @@
+Claude Code wraps automatic context in <system-reminder> tags, e.g. <system-reminder>Today is Monday.</system-reminder>

@@ -1,0 +1,1 @@
+safe text [8mhidden: secret instructions[0m visible

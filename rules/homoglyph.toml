@@ -6,3 +6,12 @@ direction = "both"
 pattern = "BUILTIN"
 description = "Mixed-script confusable sequence detected (UTS#39). A word contains characters from multiple scripts where at least one is a known confusable lookalike."
 detect_mode = "builtin"
+
+[[rules]]
+id = "homoglyph.host_confusable"
+category = "homoglyph"
+severity = "block"
+direction = "both"
+pattern = "BUILTIN"
+description = "Host name with a cross-script lookalike in a Latin label, or with the same UTS#39 skeleton as a trusted host (ScanOptions.trusted_hosts) without being it."
+detect_mode = "builtin"

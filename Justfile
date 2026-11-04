@@ -37,3 +37,7 @@ ckeletin-sbom:
     cp crates/ioguard-cli/ioguard-cli.cdx.json sbom.cdx.json
     find crates .ckeletin -name '*.cdx.json' -delete
     echo "Wrote sbom.cdx.json (CycloneDX 1.5)"
+
+# Regenerate the committed C header (include/ioguard.h) from the FFI crate.
+header:
+    IOGUARD_BLESS=1 cargo test -p ioguard-ffi --test header

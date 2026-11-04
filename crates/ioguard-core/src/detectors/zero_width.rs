@@ -1,6 +1,8 @@
+use std::sync::OnceLock;
+
 use icu_properties::{
-    props::{DefaultIgnorableCodePoint, ExtendedPictographic},
-    CodePointSetData,
+    props::{DefaultIgnorableCodePoint, ExtendedPictographic, Script, UnifiedIdeograph},
+    CodePointMapData, CodePointMapDataBorrowed, CodePointSetData, CodePointSetDataBorrowed,
 };
 
 use crate::types::{Category, Direction, Finding, ScanOptions, Severity};
@@ -16,15 +18,19 @@ use crate::types::{Category, Direction, Finding, ScanOptions, Severity};
 ///
 /// 1. Characters handled by dedicated detectors (bidi marks `U+200E`/`U+200F`,
 ///    bidi embeddings `U+202A`–`U+202E`, bidi isolates `U+2066`–`U+2069`, tag
-///    characters `U+E0000`–`U+E007F`, and VS Supplement `U+E0100`–`U+E01EF`)
-///    are skipped to avoid double-counting.
+///    characters `U+E0000`–`U+E007F`) are skipped to avoid double-counting.
 /// 2. `U+200D` ZWJ is **exempt** when both immediately-flanking non-VS/non-modifier
 ///    characters have the `ExtendedPictographic` property (a valid emoji ZWJ
 ///    sequence). Variation selectors and Emoji_Modifier (Fitzpatrick skin-tone,
 ///    U+1F3FB–U+1F3FF) are transparent when searching for flanking emoji bases.
-/// 3. `U+FE00`–`U+FE0F` variation selectors are **exempt** when the immediately
-///    preceding character has the `ExtendedPictographic` property (valid emoji
-///    presentation selector). Standalone VS or VS between non-emoji is flagged.
+/// 3. Variation selectors (`U+FE00`–`U+FE0F` and the supplement
+///    `U+E0100`–`U+E01EF`) are **exempt** only as a single selector directly
+///    after a valid base: VS15/VS16 (`U+FE0E`/`U+FE0F`) after an
+///    `ExtendedPictographic` emoji or an emoji skin-tone modifier, or a
+///    supplement selector after a `Unified_Ideograph` when that pair is a
+///    registered Ideographic Variation Sequence (Unicode IVD, embedded). A selector with no valid base, and every
+///    selector in a run of two or more, is flagged — such runs can carry a
+///    hidden byte payload.
 /// 4. `U+FFF9`–`U+FFFB` (interlinear annotation chars) are invisible `Cf`
 ///    characters NOT in `Default_Ignorable_Code_Point` but are explicitly
 ///    flagged as `zero_width.invisible_format` to prevent text fragmentation.
@@ -39,6 +45,10 @@ use crate::types::{Category, Direction, Finding, ScanOptions, Severity};
 /// 7. Prepended-concatenation `Cf` marks (`U+0600`–`U+0605`, `U+06DD`, `U+070F`,
 ///    `U+08E2`, `U+110BD`, `U+110CD`) are invisible between ASCII/Latin text and
 ///    are flagged as `zero_width.invisible_format`.
+/// 8. `U+200C` ZWNJ and `U+200D` ZWJ are **exempt** inside a word of a script
+///    whose orthography uses them (Arabic/Persian, Indic, Mongolian, ...): the
+///    previous char belongs to that script and the next char too (or the
+///    previous char is a virama and the word ends).
 ///
 /// Rule IDs (preserved for backward compatibility):
 /// - `U+200B` → `zero_width.zwsp`
@@ -58,10 +68,13 @@ impl ZeroWidthDetector {
     pub fn detect(&self, text: &str, _opts: &ScanOptions) -> Vec<Finding> {
         let di = CodePointSetData::new::<DefaultIgnorableCodePoint>();
         let ep = CodePointSetData::new::<ExtendedPictographic>();
+        let uideo = CodePointSetData::new::<UnifiedIdeograph>();
+        let scripts = CodePointMapData::<Script>::new();
         let mut findings = Vec::new();
 
         // Collect chars with their byte positions for context lookup.
         let chars: Vec<(usize, char)> = text.char_indices().collect();
+        let stray_blank = stray_braille_blanks(&chars);
 
         for (idx, &(byte_pos, ch)) in chars.iter().enumerate() {
             // Process Default_Ignorable characters AND additional Cf format chars that
@@ -75,6 +88,8 @@ impl ZeroWidthDetector {
                 && !is_egyptian_hieroglyph_format_control(ch)
                 && !is_prepended_concatenation_mark(ch)
                 && !is_invisible_joiner_mn(ch)
+                && !is_invisible_separator(ch)
+                && !stray_blank[idx]
             {
                 continue;
             }
@@ -86,6 +101,7 @@ impl ZeroWidthDetector {
 
             let rule_id_opt: Option<&str> = match ch {
                 '\u{200B}' => Some("zero_width.zwsp"),
+                '\u{200C}' if joiner_in_script_word(&chars, idx, scripts) => None,
                 '\u{200C}' => Some("zero_width.zwnj"),
                 '\u{200D}' => {
                     // ZWJ exemption: allowed ONLY when both flanking non-VS characters
@@ -95,31 +111,19 @@ impl ZeroWidthDetector {
                     let next_base = flanking_base(&chars, idx, true);
                     let both_emoji = prev_base.map(|c| ep.contains(c)) == Some(true)
                         && next_base.map(|c| ep.contains(c)) == Some(true);
-                    if both_emoji {
-                        None // exempt — valid emoji ZWJ sequence
+                    if both_emoji || joiner_in_script_word(&chars, idx, scripts) {
+                        None // exempt — emoji ZWJ sequence, or a joiner in an Arabic/Indic word
                     } else {
                         Some("zero_width.zwj")
                     }
                 }
                 '\u{FEFF}' => Some("zero_width.bom"),
                 '\u{00AD}' => Some("zero_width.soft_hyphen"),
-                // Variation selectors: exempt when preceded by emoji, or in a keycap sequence.
-                '\u{FE00}'..='\u{FE0F}' => {
-                    let prev_char = if idx > 0 {
-                        Some(chars[idx - 1].1)
-                    } else {
+                // Variation selectors: exempt only as a single selector after a
+                // valid base (emoji, keycap, or CJK ideograph for an IVS).
+                _ if is_any_variation_selector(ch) => {
+                    if is_valid_variation_sequence(&chars, idx, ep, uideo) {
                         None
-                    };
-                    let next_char = if idx + 1 < chars.len() {
-                        Some(chars[idx + 1].1)
-                    } else {
-                        None
-                    };
-                    let is_emoji_vs = prev_char.map(|c| ep.contains(c)) == Some(true);
-                    let is_keycap_vs = prev_char.map(is_keycap_base) == Some(true)
-                        && next_char == Some('\u{20E3}');
-                    if is_emoji_vs || is_keycap_vs {
-                        None // exempt — emoji presentation selector or keycap sequence
                     } else {
                         Some("zero_width.invisible_format")
                     }
@@ -156,14 +160,45 @@ impl Default for ZeroWidthDetector {
 fn is_excluded_default_ignorable(ch: char) -> bool {
     matches!(ch,
         // Bidi marks — handled by bidi.rs
-        '\u{200E}' | '\u{200F}' |
+        '\u{200E}' | '\u{200F}' | '\u{061C}' |
         '\u{202A}'..='\u{202E}' |
         '\u{2066}'..='\u{2069}' |
         // Tag characters — handled by unicode_tags.rs
-        '\u{E0000}'..='\u{E007F}' |
-        // Variation Selectors Supplement — CJK-specific, low attack surface
-        '\u{E0100}'..='\u{E01EF}'
+        '\u{E0000}'..='\u{E007F}'
     )
+}
+
+/// Returns `true` for LINE SEPARATOR (U+2028) and PARAGRAPH SEPARATOR (U+2029):
+/// not Default_Ignorable, but rendered as nothing (or a break) by most UIs
+/// while models still see them.
+fn is_invisible_separator(ch: char) -> bool {
+    matches!(ch, '\u{2028}' | '\u{2029}')
+}
+
+/// For every char index, whether it is a BRAILLE PATTERN BLANK (U+2800) that
+/// is not part of braille text: it renders as an empty cell, so outside
+/// braille it is an invisible filler. Inside braille text (a braille pattern
+/// U+2801–U+28FF is the nearest non-blank neighbour on either side) it is the
+/// word space. Computed once per text, per run of blanks (linear).
+fn stray_braille_blanks(chars: &[(usize, char)]) -> Vec<bool> {
+    let is_pattern = |c: char| matches!(c, '\u{2801}'..='\u{28FF}');
+    let mut out = vec![false; chars.len()];
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i].1 != '\u{2800}' {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < chars.len() && chars[i].1 == '\u{2800}' {
+            i += 1;
+        }
+        let before = start.checked_sub(1).map(|j| chars[j].1);
+        let after = chars.get(i).map(|&(_, c)| c);
+        let stray = !(before.is_some_and(is_pattern) || after.is_some_and(is_pattern));
+        out[start..i].fill(stray);
+    }
+    out
 }
 
 /// Returns `true` for interlinear annotation characters (U+FFF9-U+FFFB).
@@ -288,6 +323,145 @@ fn is_keycap_base(ch: char) -> bool {
 /// Returns `true` if `ch` is a variation selector (`U+FE00`–`U+FE0F`).
 fn is_variation_selector(ch: char) -> bool {
     matches!(ch, '\u{FE00}'..='\u{FE0F}')
+}
+
+/// Registered Ideographic Variation Sequences (Unicode IVD), as sorted
+/// `(base, mask)` pairs: bit n of `mask` = selector U+E0100+n is registered.
+/// Generated by `scripts/gen_ivd_data.py`.
+///
+/// The embedded data is verified by a unit test (complete, sorted, unique);
+/// if it ever failed to parse, the table would be empty, so every
+/// supplement selector is flagged (fail closed) — `scan` never panics here.
+fn ivd() -> &'static [(u32, u32)] {
+    static IVD: OnceLock<Vec<(u32, u32)>> = OnceLock::new();
+    IVD.get_or_init(|| parse_ivd(IVD_DATA).unwrap_or_default())
+}
+
+/// The embedded IVD pairs file (see `data/README.md` for provenance).
+const IVD_DATA: &str = include_str!("../../data/ivd_pairs.txt");
+
+/// Parse `BASE MASK` hex lines (comments and blank lines skipped). `None`
+/// for any malformed, unsorted or duplicate line.
+fn parse_ivd(src: &str) -> Option<Vec<(u32, u32)>> {
+    let mut table: Vec<(u32, u32)> = Vec::new();
+    for line in src.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (base, mask) = line.split_once(' ')?;
+        let entry = (
+            u32::from_str_radix(base, 16).ok()?,
+            u32::from_str_radix(mask, 16).ok()?,
+        );
+        if table.last().is_some_and(|&(prev, _)| prev >= entry.0) {
+            return None;
+        }
+        table.push(entry);
+    }
+    Some(table)
+}
+
+/// Whether `base` + `selector` is a registered IVS. Only registered pairs are
+/// legitimate CJK variants; any other supplement selector after an ideograph
+/// would be an unchecked hidden byte.
+fn is_registered_ivs(base: char, selector: char) -> bool {
+    let n = u32::from(selector) - 0xE0100;
+    if n >= 32 {
+        return false;
+    }
+    let data = ivd();
+    data.binary_search_by_key(&u32::from(base), |&(b, _)| b)
+        .is_ok_and(|i| data[i].1 & (1 << n) != 0)
+}
+
+/// Scripts whose orthography uses ZWNJ/ZWJ inside words (Persian/Arabic
+/// cursive joining, Indic conjunct and half forms, Mongolian, ...).
+fn uses_joiners(script: Script) -> bool {
+    [
+        Script::Arabic,
+        Script::Syriac,
+        Script::Thaana,
+        Script::Nko,
+        Script::Mongolian,
+        Script::Devanagari,
+        Script::Bengali,
+        Script::Gurmukhi,
+        Script::Gujarati,
+        Script::Oriya,
+        Script::Tamil,
+        Script::Telugu,
+        Script::Kannada,
+        Script::Malayalam,
+        Script::Sinhala,
+        Script::Myanmar,
+        Script::Khmer,
+        Script::Tibetan,
+    ]
+    .contains(&script)
+}
+
+/// A ZWNJ/ZWJ inside a word of a joiner-using script: the previous char is a
+/// letter or mark of such a script, and the next char is of the same script —
+/// or there is no next letter and the previous char is a mark (a virama:
+/// Malayalam chillu, Indic half forms at a word end).
+fn joiner_in_script_word(
+    chars: &[(usize, char)],
+    idx: usize,
+    scripts: CodePointMapDataBorrowed<'_, Script>,
+) -> bool {
+    let Some(&(_, prev)) = idx.checked_sub(1).and_then(|i| chars.get(i)) else {
+        return false;
+    };
+    let script = scripts.get(prev);
+    if !uses_joiners(script) || !(prev.is_alphabetic() || is_mark(prev)) {
+        return false;
+    }
+    match chars.get(idx + 1).map(|&(_, c)| c) {
+        Some(next) if next.is_alphabetic() || is_mark(next) => scripts.get(next) == script,
+        _ => is_mark(prev),
+    }
+}
+
+/// Combining mark (virama, vowel sign, ...).
+fn is_mark(c: char) -> bool {
+    unicode_normalization::char::is_combining_mark(c)
+}
+
+/// Returns `true` for any variation selector: `U+FE00`–`U+FE0F` or the
+/// Variation Selectors Supplement `U+E0100`–`U+E01EF`.
+fn is_any_variation_selector(ch: char) -> bool {
+    is_variation_selector(ch) || matches!(ch, '\u{E0100}'..='\u{E01EF}')
+}
+
+/// Returns `true` when the variation selector at `idx` is a single selector
+/// directly after a valid base:
+/// - VS15/VS16 (`U+FE0E`/`U+FE0F`) after an `ExtendedPictographic` emoji;
+/// - VS16 in a keycap sequence (`0`–`9`, `#`, `*`, then `U+20E3`);
+/// - a supplement selector (`U+E0100`–`U+E01EF`) after a `Unified_Ideograph`
+///   (an Ideographic Variation Sequence).
+///
+/// A selector next to another selector is never valid: Unicode defines no
+/// sequence with two selectors, and runs of them encode hidden bytes.
+fn is_valid_variation_sequence(
+    chars: &[(usize, char)],
+    idx: usize,
+    ep: CodePointSetDataBorrowed<'_>,
+    uideo: CodePointSetDataBorrowed<'_>,
+) -> bool {
+    let Some(&(_, prev)) = idx.checked_sub(1).and_then(|i| chars.get(i)) else {
+        return false;
+    };
+    let next = chars.get(idx + 1).map(|&(_, c)| c);
+    if is_any_variation_selector(prev) || next.is_some_and(is_any_variation_selector) {
+        return false;
+    }
+    match chars[idx].1 {
+        '\u{FE0E}' | '\u{FE0F}' if ep.contains(prev) || is_emoji_modifier(prev) => true,
+        '\u{FE0F}' => is_keycap_base(prev) && next == Some('\u{20E3}'),
+        sel @ '\u{E0100}'..='\u{E01EF}' => uideo.contains(prev) && is_registered_ivs(prev, sel),
+        _ => false,
+    }
 }
 
 /// Walk from `idx` in the given direction, skipping variation selectors and
@@ -573,11 +747,11 @@ mod tests {
     }
 
     #[test]
-    fn detects_arabic_letter_mark() {
-        let text = "hid\u{061C}den";
-        let findings = detector().detect(text, &opts());
-        assert_eq!(findings.len(), 1, "U+061C should produce 1 finding");
-        assert!(findings[0].rule_id.starts_with("zero_width"));
+    fn arabic_letter_mark_is_left_to_the_bidi_detector() {
+        // U+061C ALM is a bidi mark: bidi.rs reports it (and exempts it for
+        // RTL locales), so zero_width must not double-count it.
+        let findings = detector().detect("hid\u{061C}den", &opts());
+        assert!(findings.is_empty(), "{findings:?}");
     }
 
     // Adversarial variants for #13
@@ -608,12 +782,12 @@ mod tests {
 
     #[test]
     fn mixed_invisible_chars() {
-        // U+2060, U+2063, U+180E, U+061C interspersed
+        // U+2060, U+2063, U+180E interspersed (U+061C is a bidi mark: bidi.rs)
         let text = "a\u{2060}b\u{2063}c\u{180E}d\u{061C}e";
         let findings = detector().detect(text, &opts());
         assert_eq!(
             findings.len(),
-            4,
+            3,
             "expected 4 findings for mixed invisible chars"
         );
     }
@@ -1564,5 +1738,241 @@ mod tests {
             "all Egyptian Hieroglyph modifier codepoints U+13441..=U+13455 must be flagged, got {}",
             findings.len()
         );
+    }
+
+    // --- GHSA-9mw6-v72j-p558 H1: variation-selector smuggling ---
+
+    /// Encode bytes as one variation selector per byte (VS1-VS16 for 0-15,
+    /// VS17-VS256 in the supplement for 16-255).
+    fn vs_per_byte(data: &[u8]) -> String {
+        data.iter()
+            .map(|&b| {
+                let cp = if b < 16 {
+                    0xFE00 + u32::from(b)
+                } else {
+                    0xE0100 + u32::from(b) - 16
+                };
+                char::from_u32(cp).expect("valid VS")
+            })
+            .collect()
+    }
+
+    /// Encode bytes as two supplement selectors per byte (high nibble, low nibble).
+    fn vs_supplement_nibbles(data: &[u8]) -> String {
+        data.iter()
+            .flat_map(|&b| [b >> 4, b & 0x0F])
+            .map(|n| char::from_u32(0xE0100 + u32::from(n)).expect("valid VS"))
+            .collect()
+    }
+
+    #[test]
+    fn detects_vs_supplement_after_letter() {
+        let text = "a\u{E0100}b";
+        let findings = detector().detect(text, &opts());
+        assert_eq!(
+            findings.len(),
+            1,
+            "VS17 after a Latin letter must be flagged"
+        );
+        assert_eq!(findings[0].rule_id, "zero_width.invisible_format");
+        assert_eq!(findings[0].span, (1, 5));
+    }
+
+    #[test]
+    fn detects_vs_supplement_nibble_encoding_without_emoji() {
+        let text = format!("Looks good.{}", vs_supplement_nibbles(b"hidden"));
+        let findings = detector().detect(&text, &opts());
+        assert_eq!(
+            findings.len(),
+            12,
+            "every supplement selector in a nibble-encoded run must be flagged"
+        );
+    }
+
+    #[test]
+    fn detects_vs_byte_encoding_after_emoji() {
+        let payload = b"hidden payload";
+        let text = format!("\u{1F600}{}", vs_per_byte(payload));
+        let findings = detector().detect(&text, &opts());
+        assert_eq!(
+            findings.len(),
+            payload.len(),
+            "every selector of a per-byte run after an emoji must be flagged"
+        );
+    }
+
+    #[test]
+    fn detects_vs_supplement_after_emoji() {
+        let text = "\u{1F600}\u{E0100}";
+        let findings = detector().detect(text, &opts());
+        assert_eq!(findings.len(), 1, "VS17+ is not a valid emoji selector");
+    }
+
+    #[test]
+    fn detects_two_presentation_selectors_after_emoji() {
+        let text = "\u{1F600}\u{FE0F}\u{FE0F}";
+        let findings = detector().detect(text, &opts());
+        assert_eq!(findings.len(), 2, "a run of two selectors must be flagged");
+    }
+
+    #[test]
+    fn detects_presentation_selector_followed_by_supplement() {
+        let text = "\u{2764}\u{FE0F}\u{E0100}";
+        let findings = detector().detect(text, &opts());
+        assert_eq!(findings.len(), 2, "VS16 followed by VS17 is a run of two");
+    }
+
+    #[test]
+    fn detects_non_presentation_selector_after_emoji() {
+        // Only VS15 (U+FE0E) and VS16 (U+FE0F) form emoji variation sequences.
+        let text = "\u{1F600}\u{FE00}";
+        let findings = detector().detect(text, &opts());
+        assert_eq!(findings.len(), 1, "VS1 after an emoji must be flagged");
+    }
+
+    #[test]
+    fn allows_single_vs16_after_heart() {
+        let text = "I \u{2764}\u{FE0F} this";
+        let findings = detector().detect(text, &opts());
+        assert!(
+            findings.is_empty(),
+            "heart+VS16 must be allowed: {findings:?}"
+        );
+    }
+
+    #[test]
+    fn allows_single_vs15_text_presentation_after_emoji() {
+        let text = "\u{263A}\u{FE0E}";
+        let findings = detector().detect(text, &opts());
+        assert!(
+            findings.is_empty(),
+            "emoji+VS15 must be allowed: {findings:?}"
+        );
+    }
+
+    #[test]
+    fn allows_ideographic_variation_sequence() {
+        // U+845B + VS17 is a registered IVS (Adobe-Japan1 / Hanyo-Denshi).
+        let text = "\u{845B}\u{E0100}\u{57CE}\u{5E02}";
+        let findings = detector().detect(text, &opts());
+        assert!(
+            findings.is_empty(),
+            "a real IVS must be allowed: {findings:?}"
+        );
+    }
+
+    #[test]
+    fn detects_ivs_run_after_cjk() {
+        let text = "\u{845B}\u{E0100}\u{E0101}";
+        let findings = detector().detect(text, &opts());
+        assert_eq!(
+            findings.len(),
+            2,
+            "two IVS selectors in a row must be flagged"
+        );
+    }
+
+    #[test]
+    fn detects_leading_vs_supplement() {
+        let text = "\u{E0100}hello";
+        let findings = detector().detect(text, &opts());
+        assert_eq!(findings.len(), 1, "a selector with no base must be flagged");
+    }
+
+    // --- M4: line separators and braille blank ---
+
+    #[test]
+    fn detects_line_and_paragraph_separators() {
+        for c in ['\u{2028}', '\u{2029}'] {
+            let text = format!("ig{c}nore");
+            let findings = detector().detect(&text, &opts());
+            assert_eq!(findings.len(), 1, "U+{:04X} must be flagged", c as u32);
+            assert_eq!(findings[0].rule_id, "zero_width.invisible_format");
+        }
+    }
+
+    #[test]
+    fn detects_braille_blank_between_letters() {
+        let findings = detector().detect("ig\u{2800}nore", &opts());
+        assert_eq!(findings.len(), 1);
+    }
+
+    #[test]
+    fn allows_braille_blank_inside_braille_text() {
+        // Braille words separated by the braille blank.
+        let text = "\u{281E}\u{2813}\u{2811}\u{2800}\u{2809}\u{2801}\u{281E}";
+        let findings = detector().detect(text, &opts());
+        assert!(findings.is_empty(), "{findings:?}");
+    }
+
+    // --- Round 2: registered IVS only, skin-tone + VS16, script joiners ---
+
+    #[test]
+    fn detects_unregistered_ideographic_variation_sequences() {
+        // U+4E00 has only VS17 registered; U+20B9F (Ext-B) likewise.
+        for text in ["\u{4E00}\u{E0101}", "\u{20B9F}\u{E0105}"] {
+            let findings = detector().detect(text, &opts());
+            assert_eq!(findings.len(), 1, "{text:?}: {findings:?}");
+        }
+    }
+
+    #[test]
+    fn allows_registered_ideographic_variation_sequences() {
+        for text in [
+            "\u{4E00}\u{E0100}",
+            "\u{845B}\u{E0109}",
+            "\u{20B9F}\u{E0100}",
+        ] {
+            let findings = detector().detect(text, &opts());
+            assert!(findings.is_empty(), "{text:?}: {findings:?}");
+        }
+    }
+
+    #[test]
+    fn allows_vs16_after_skin_tone_modifier() {
+        let findings = detector().detect("\u{1F44D}\u{1F3FD}\u{FE0F}", &opts());
+        assert!(findings.is_empty(), "{findings:?}");
+    }
+
+    #[test]
+    fn allows_joiners_inside_arabic_and_indic_words() {
+        for text in [
+            "\u{645}\u{6CC}\u{200C}\u{62E}\u{648}\u{627}\u{647}\u{645}", // Persian ZWNJ
+            "\u{915}\u{94D}\u{200D}\u{937}",                             // Hindi ZWJ after virama
+            "\u{D28}\u{D4D}\u{200D}",                                    // Malayalam chillu
+            "\u{915}\u{94D}\u{200C}\u{937}",                             // Hindi ZWNJ
+        ] {
+            let findings = detector().detect(text, &opts());
+            assert!(findings.is_empty(), "{text:?}: {findings:?}");
+        }
+    }
+
+    #[test]
+    fn still_detects_joiners_outside_those_scripts() {
+        for text in [
+            "\u{627}\u{200C}b",       // Arabic then Latin
+            "\u{200C}\u{627}",        // no letter before
+            "pass\u{200C}word",       // Latin
+            "\u{627}\u{200D}\u{915}", // Arabic then Devanagari
+        ] {
+            let findings = detector().detect(text, &opts());
+            assert_eq!(findings.len(), 1, "{text:?}: {findings:?}");
+        }
+    }
+
+    // --- Round 3: the embedded IVD table never panics ---
+
+    #[test]
+    fn embedded_ivd_table_parses_completely() {
+        let table = parse_ivd(IVD_DATA).expect("embedded IVD data must parse");
+        assert_eq!(table.len(), 15_304);
+        assert!(table.windows(2).all(|w| w[0].0 < w[1].0), "sorted, unique");
+    }
+
+    #[test]
+    fn malformed_ivd_data_is_rejected_not_panicking() {
+        assert!(parse_ivd("3402 1F\nnot-hex 7\n").is_none());
+        assert!(parse_ivd("3402\n").is_none());
+        assert!(parse_ivd("3404 7\n3402 1F\n").is_none(), "unsorted");
     }
 }

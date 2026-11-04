@@ -1,0 +1,22 @@
+[[rules]]
+id = "limits.input_too_large"
+category = "limits"
+severity = "block"
+direction = "both"
+pattern = "BUILTIN"
+# Input longer than ScanOptions.max_input_bytes: only the first
+# max_input_bytes are scanned, and the scan blocks (fail-closed).
+description = "Input exceeds the configured maximum size"
+detect_mode = "builtin"
+
+[[rules]]
+id = "limits.findings_truncated"
+category = "limits"
+severity = "block"
+direction = "both"
+pattern = "BUILTIN"
+# One rule produced more than ScanOptions.max_findings_per_rule findings. The
+# extra findings are replaced by this one summary, which carries the severity
+# of the rule it summarises (block or warn) and the count in its preview.
+description = "Findings for one rule exceeded the per-rule cap"
+detect_mode = "builtin"

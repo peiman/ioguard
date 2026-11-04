@@ -1,89 +1,149 @@
+use std::collections::{BTreeMap, HashMap};
+
+use regex::Regex;
 use unicode_normalization::UnicodeNormalization;
 
 use crate::detectors::luhn;
-use crate::ruleset::Ruleset;
-use crate::types::make_preview;
+use crate::detectors::secret_evasion::{self as evasion, Variant, DECODE_BUDGET_BYTES};
+use crate::ruleset::{CompiledRule, Ruleset};
 use crate::types::{Category, Direction, Finding, ScanOptions, Severity};
 
-/// Build a mapping from byte offsets in the NFKC-normalized string back to byte offsets
-/// in the original string, to allow accurate span reporting when matching on normalized text.
+/// Zero code points of the Unicode decimal-digit blocks that NFKC does NOT fold
+/// to ASCII (Arabic-Indic, Devanagari, Thai, ...). The secret detector folds
+/// these 1:1 to `0`-`9` so card numbers written in native digits are checked.
+const NATIVE_DIGIT_ZEROS: &[u32] = &[
+    0x0660, 0x06F0, 0x07C0, 0x0966, 0x09E6, 0x0A66, 0x0AE6, 0x0B66, 0x0BE6, 0x0C66, 0x0CE6, 0x0D66,
+    0x0DE6, 0x0E50, 0x0ED0, 0x0F20, 0x1040, 0x1090, 0x17E0, 0x1810, 0x1946, 0x19D0, 0x1A80, 0x1A90,
+    0x1B50, 0x1BB0, 0x1C40, 0x1C50, 0xA620, 0xA8D0, 0xA900, 0xA9D0, 0xA9F0, 0xAA50, 0xABF0,
+];
+
+/// Fold a native decimal digit to its ASCII digit, if it is one.
+fn fold_native_digit(c: char) -> Option<char> {
+    let cp = c as u32;
+    NATIVE_DIGIT_ZEROS
+        .iter()
+        .find(|&&zero| (zero..zero + 10).contains(&cp))
+        .and_then(|&zero| char::from_digit(cp - zero, 10))
+}
+
+/// NFKC-normalise `original` (plus native-digit folding) and build a map from
+/// every byte offset of the normalised string back to the byte offset of the
+/// original character that produced it, with one sentinel entry for the end.
 ///
-/// Returns `(normalized_string, norm_byte_to_orig_byte)` where `norm_byte_to_orig_byte[i]`
-/// is the byte offset in `original` corresponding to the start of the normalized char whose
-/// UTF-8 encoding starts at or before byte `i` of the normalized string.
-///
-/// Specifically, for each character position `k` in the normalized string (by char, not byte),
-/// we track:
-///   - `norm_byte`: the byte offset of char `k` in the normalized UTF-8
-///   - `orig_byte`: the byte offset of the *original* char(s) that produced char `k`
-///
-/// We record two entries per normalized char:
-///   start → corresponding original start
-///   end   → corresponding original end (i.e. start of the next original char)
-///
-/// This lets us map `norm_match.start()` → `orig_start` and `norm_match.end()` → `orig_end`.
-fn nfkc_with_offset_map(original: &str) -> (String, Vec<usize>) {
+/// Matching runs on the normalised text so fullwidth / math / native-digit
+/// forms hit the ASCII patterns; spans are mapped back through the map.
+pub(crate) fn nfkc_with_offset_map(original: &str) -> (String, Vec<usize>) {
     let mut normalized = String::with_capacity(original.len());
-    // For each byte index in `normalized`, store the corresponding byte index in `original`
-    // where the source char started.
-    let mut norm_byte_to_orig_start: Vec<usize> = Vec::with_capacity(original.len());
-    // We also need one sentinel beyond the end.
-    // Strategy: track orig_byte_start for each normalized char, and record the orig_byte_end
-    // for the last position (the one past the last char).
-
-    let mut orig_byte = 0usize;
-
-    for orig_char in original.chars() {
-        let orig_char_len = orig_char.len_utf8();
-        // NFKC-decompose this single char (may expand to multiple chars, e.g. ligatures)
-        let mut expanded: String = std::iter::once(orig_char).nfkc().collect();
-        if expanded.is_empty() {
-            // NFKC of a char should never be empty, but handle defensively
-            expanded.push(orig_char);
+    let mut map: Vec<usize> = Vec::with_capacity(original.len() + 1);
+    for (orig_byte, orig_char) in original.char_indices() {
+        if orig_char.is_ascii() {
+            normalized.push(orig_char);
+            map.push(orig_byte);
+            continue;
         }
-        for norm_char in expanded.chars() {
-            let norm_char_len = norm_char.len_utf8();
-            // Each byte of this norm_char maps back to orig_byte
-            for _ in 0..norm_char_len {
-                norm_byte_to_orig_start.push(orig_byte);
-            }
-            normalized.push(norm_char);
+        if let Some(d) = fold_native_digit(orig_char) {
+            normalized.push(d);
+            map.push(orig_byte);
+            continue;
         }
-        orig_byte += orig_char_len;
+        let before = normalized.len();
+        normalized.extend(std::iter::once(orig_char).nfkc());
+        if normalized.len() == before {
+            normalized.push(orig_char);
+        }
+        map.resize(normalized.len(), orig_byte);
     }
-    // Sentinel: byte offset just past the last original char
-    norm_byte_to_orig_start.push(orig_byte);
-
-    (normalized, norm_byte_to_orig_start)
+    map.push(original.len());
+    (normalized, map)
 }
 
-/// Strip spaces and dashes from a candidate PAN string to get raw digits.
+/// Raw digits of a candidate card number.
 fn strip_non_digits(s: &str) -> String {
-    s.chars().filter(|c| c.is_ascii_digit()).collect()
+    s.chars().filter(char::is_ascii_digit).collect()
 }
 
-/// Normalize an allowlist entry for comparison (strip spaces/dashes to raw digits
-/// for PAN comparisons; use as-is for other entries).
-fn normalize_for_allowlist(s: &str) -> String {
-    s.chars().filter(|c| c.is_ascii_digit()).collect()
-}
-
-/// Check whether the matched text appears in the rule's allowlist.
-///
-/// For PAN rules (luhn_validate = true), we compare stripped digits.
-/// For other rules, we compare the full matched text.
-fn is_allowlisted(matched: &str, allowlist: &[String], luhn_validate: bool) -> bool {
-    if luhn_validate {
-        let stripped = strip_non_digits(matched);
-        allowlist
-            .iter()
-            .any(|entry| normalize_for_allowlist(entry) == stripped)
+/// Exact allowlist: card rules compare digits only; other rules compare the
+/// `secret` group when the rule has one, otherwise the whole match. Exact
+/// equality only — a real credential with a sample value appended or embedded
+/// is not allowlisted.
+fn is_allowlisted(matched: &str, secret: Option<&str>, rule: &CompiledRule) -> bool {
+    let def = &rule.definition;
+    if def.luhn_validate {
+        let digits = strip_non_digits(matched);
+        def.allowlist.iter().any(|e| strip_non_digits(e) == digits)
     } else {
-        allowlist.iter().any(|entry| entry == matched)
+        let value = secret.unwrap_or(matched);
+        def.allowlist.iter().any(|e| e == value)
     }
 }
 
-/// Convert a rule severity string to the `Severity` enum.
+/// Whether a `secret` value is an obvious documentation placeholder. A value
+/// of 12+ chars that mixes letters and digits is never treated as one.
+fn is_placeholder(value: &str, placeholder_re: &Regex) -> bool {
+    let mixed =
+        value.chars().any(|c| c.is_ascii_alphabetic()) && value.chars().any(|c| c.is_ascii_digit());
+    if mixed && value.chars().count() >= 12 {
+        return false;
+    }
+    placeholder_re.is_match(value)
+}
+
+/// True when `start..end` lies inside a run of 32+ hex characters that also
+/// contains a letter — a hash or hex id (git SHA, SHA-256), not a card number.
+fn inside_hex_hash(bytes: &[u8], start: usize, end: usize) -> bool {
+    let mut lo = start;
+    while lo > 0 && bytes[lo - 1].is_ascii_hexdigit() {
+        lo -= 1;
+    }
+    let mut hi = end;
+    while hi < bytes.len() && bytes[hi].is_ascii_hexdigit() {
+        hi += 1;
+    }
+    let run = &bytes[lo..hi];
+    run.len() >= 32 && run.iter().any(u8::is_ascii_alphabetic)
+}
+
+/// Byte length of the shortest prefix of `s` containing `n` ASCII digits.
+fn byte_len_of_digits(s: &str, n: usize) -> usize {
+    let mut seen = 0;
+    for (i, c) in s.char_indices() {
+        if c.is_ascii_digit() {
+            seen += 1;
+            if seen == n {
+                return i + 1;
+            }
+        }
+    }
+    s.len()
+}
+
+/// Card-number structure check on the normalised digits: total length 13–19
+/// and a known issuer prefix (IIN) with a length that issuer uses.
+fn is_plausible_pan(digits: &str) -> bool {
+    let len = digits.len();
+    let p = |n: usize| {
+        digits
+            .get(..n)
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(0)
+    };
+    match digits.as_bytes().first() {
+        Some(b'4') => matches!(len, 13 | 16 | 19),
+        Some(b'5') => (51..=55).contains(&p(2)) && len == 16,
+        Some(b'2') => (2221..=2720).contains(&p(4)) && len == 16,
+        Some(b'3') => {
+            (matches!(p(2), 34 | 37) && len == 15)
+                || ((3528..=3589).contains(&p(4)) && (16..=19).contains(&len))
+                || ((matches!(p(2), 36 | 38) || (300..=305).contains(&p(3))) && len == 14)
+        }
+        Some(b'6') => {
+            (p(4) == 6011 || p(2) == 65 || (644..=649).contains(&p(3)) || p(2) == 62)
+                && (16..=19).contains(&len)
+        }
+        _ => false,
+    }
+}
+
 fn parse_severity(s: &str) -> Severity {
     match s {
         "warn" => Severity::Warn,
@@ -91,7 +151,6 @@ fn parse_severity(s: &str) -> Severity {
     }
 }
 
-/// Convert a rule direction string to the `Direction` enum.
 fn parse_direction(s: &str) -> Direction {
     match s {
         "input" => Direction::Input,
@@ -100,101 +159,354 @@ fn parse_direction(s: &str) -> Direction {
     }
 }
 
+/// A rule match inside some haystack, with the verdict-relevant outcome.
+pub(crate) struct SecretMatch<'r> {
+    pub rule: &'r CompiledRule,
+    /// Byte span of the credential inside the haystack.
+    pub start: usize,
+    pub end: usize,
+    pub severity: Severity,
+    /// Safe preview: the rule's fixed prefix (or the card IIN, at most 4
+    /// digits) plus the credential length — never its variable characters.
+    pub preview: String,
+}
+
+/// Which rules a pass runs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RuleSet {
+    /// Every secret rule.
+    All,
+    /// Every rule except card numbers (decoded text).
+    NoCards,
+    /// Only distinctive-prefix rules (`squeeze = true`).
+    Prefix,
+}
+
+/// An accepted match in normalised-text coordinates, with its id suffix.
+struct Hit<'r> {
+    m: SecretMatch<'r>,
+    suffix: &'static str,
+}
+
 /// The secret detector: runs all secret-category rules from the ruleset.
+///
+/// Besides the direct pass it runs bounded, linear-time rescans so that
+/// common evasions still match (see `secret_evasion`):
+/// - `<id>.encoded` — the credential was found after decoding base64 /
+///   base64url / hex runs or `%XX`, HTML-entity, JSON `\u` or
+///   quoted-printable escapes (up to two nested layers), or in the rot13 or
+///   reversed copy of the text (prefix rules only). For base64/hex the span
+///   is the whole encoded run; otherwise it is the exact source span.
+/// - `<id>.squeezed` — the credential was found after removing whitespace,
+///   control/invisible characters, combining marks and markdown/code
+///   punctuation, mapping Unicode dashes to `-`, folding single-char
+///   confusables (Cyrillic `а`→`a`) and, for prefix rules, matching
+///   case-insensitively. Merged words must look like a split credential, and
+///   case-folded matches must be one unbroken token containing a digit.
+///
+/// A rescan hit that overlaps a direct hit of the same rule is dropped.
 pub struct SecretDetector {
-    ruleset: Ruleset,
+    rules: Vec<CompiledRule>,
+    /// Case-insensitive copies of the prefix rules' regexes (same index).
+    ci: Vec<Option<Regex>>,
+    placeholder_re: Regex,
 }
 
 impl SecretDetector {
     /// Create a new `SecretDetector` using the default embedded ruleset.
     pub fn new() -> Self {
         let ruleset = Ruleset::default_rules().expect("default ruleset must load");
-        Self { ruleset }
+        let rules = ruleset
+            .rules
+            .into_iter()
+            .filter(|r| r.definition.category == "secret" && r.regex.is_some())
+            .collect::<Vec<_>>();
+        let ci = rules
+            .iter()
+            .map(|r| {
+                r.definition.squeeze.then(|| {
+                    Regex::new(&format!("(?i:{})", r.definition.pattern))
+                        .expect("case-insensitive secret regex must compile")
+                })
+            })
+            .collect();
+        // Values that are obviously documentation placeholders, not secrets.
+        let placeholder_re = Regex::new(
+            r"(?i)^(?:pass(?:word|wd)?|secret|changeme|change_me|guest|example|redacted|x+|\*+|\.+|<[^<>]*>|\$\{[^}]*\}|\$\w+|\{\{[^}]*\}\}|%s|%\(\w+\)s|your[_-]?(?:pass(?:word)?|token|secret|key|api[_-]?key|access[_-]?token|auth[_-]?token)(?:[_-]here)?|(?:pass(?:word)?|token|secret|key)[_-]here|\w{0,8}_x{3,})$",
+        )
+        .expect("placeholder regex must compile");
+        Self {
+            rules,
+            ci,
+            placeholder_re,
+        }
     }
 
     /// Detect secrets in the given text and return a list of findings.
-    pub fn detect(&self, text: &str, _opts: &ScanOptions) -> Vec<Finding> {
-        let mut findings = Vec::new();
+    ///
+    /// Matching runs on the NFKC-normalised text (fullwidth ＡＫＩＡ → AKIA,
+    /// native digits → ASCII); spans are mapped back to the original text.
+    pub fn detect(&self, text: &str, opts: &ScanOptions) -> Vec<Finding> {
+        let (normalized, map) = nfkc_with_offset_map(text);
+        let mut hits = Hits::new(opts.max_findings_per_rule.saturating_add(1));
+        for m in self.find(&normalized, RuleSet::All, false) {
+            hits.push(m, "");
+        }
 
-        // Build NFKC-normalized copy and byte-offset map once for all rules.
-        // This folds fullwidth/halfwidth variants (ＡＩｚａ→AIza, ＡＫＩＡ→AKIA, ｓｋ→sk)
-        // so that provider-prefix patterns fire even when characters are encoded with
-        // fullwidth Unicode code points. Match offsets are mapped back to the original
-        // byte positions for accurate span and preview reporting.
-        let (normalized_text, norm_to_orig) = nfkc_with_offset_map(text);
-
-        for rule in &self.ruleset.rules {
-            if rule.definition.category != "secret" {
-                continue;
-            }
-
-            // Secret rules are always regex-driven; skip any builtin rules in the secret category.
-            let Some(ref regex) = rule.regex else {
-                continue;
-            };
-
-            // Run the regex on the NFKC-normalized text. Map match byte offsets back
-            // to original byte offsets using the precomputed offset map.
-            for m in regex.find_iter(&normalized_text) {
-                // Map normalized byte range → original byte range.
-                let orig_start = norm_to_orig[m.start()];
-                let orig_end = norm_to_orig[m.end()];
-                let matched = &text[orig_start..orig_end];
-
-                // PAN digit-adjacency boundary check.
-                //
-                // The card_pan pattern intentionally omits \b anchors because \b cannot
-                // distinguish a letter→digit transition (both \w) from a true boundary.
-                // Without \b, the pattern can match inside "card4111...1111here" but would
-                // also extend into longer digit runs like "94111...11111" (17 digits).
-                //
-                // Rule: suppress the match ONLY if the char immediately before or after
-                // the span is an ASCII digit (the PAN is embedded in a longer digit run).
-                // Adjacent letters, underscores, and punctuation are valid delimiters —
-                // the PAN is still blocked in those cases.
-                //
-                // Note: boundary check runs on orig_start/orig_end (original text offsets),
-                // since card numbers are ASCII and NFKC won't change digit boundaries.
-                if rule.definition.luhn_validate {
-                    let text_bytes = text.as_bytes();
-                    let before_is_digit =
-                        orig_start > 0 && text_bytes[orig_start - 1].is_ascii_digit();
-                    let after_is_digit =
-                        orig_end < text_bytes.len() && text_bytes[orig_end].is_ascii_digit();
-                    if before_is_digit || after_is_digit {
-                        continue;
-                    }
+        // Squeezed rescan: case-sensitive first, then case-insensitive.
+        let squeezed = evasion::squeeze(&normalized);
+        for ci in [false, true] {
+            for m in self.find(&squeezed.text, RuleSet::Prefix, ci) {
+                let (s, e) = squeezed.map.map(m.start, m.end);
+                let orig = &normalized[s..e];
+                let merged = orig.chars().any(char::is_whitespace);
+                let plausible = if ci {
+                    !merged && m_has_digit(&squeezed.text[m.start..m.end])
+                } else {
+                    !merged || evasion::merge_is_plausible(orig)
+                };
+                if plausible {
+                    hits.push(remap(m, s, e), ".squeezed");
                 }
-
-                // Allowlist check (must happen before Luhn to allow test cards)
-                if is_allowlisted(
-                    matched,
-                    &rule.definition.allowlist,
-                    rule.definition.luhn_validate,
-                ) {
-                    continue;
-                }
-
-                // Luhn validation for PAN rules
-                if rule.definition.luhn_validate {
-                    let digits = strip_non_digits(matched);
-                    if !luhn::is_valid_luhn(&digits) {
-                        continue;
-                    }
-                }
-
-                findings.push(Finding {
-                    rule_id: rule.definition.id.clone(),
-                    category: Category::Secret,
-                    severity: parse_severity(&rule.definition.severity),
-                    direction: parse_direction(&rule.definition.direction),
-                    span: (orig_start, orig_end),
-                    preview: make_preview(matched),
-                });
             }
         }
 
-        findings
+        // Decode-and-rescan (bounded), plus rot13 / reversed copies.
+        let mut budget = DECODE_BUDGET_BYTES;
+        for m in self.encoded(&normalized, 1, &mut budget) {
+            let (s, e) = (m.start, m.end);
+            hits.push(remap(m, s, e), ".encoded");
+        }
+        // base64/hex wrapped across lines or spaced into groups: decode the
+        // runs of the squeezed copy too (same budget).
+        for v in evasion::decode_candidates(&squeezed.text, &mut budget) {
+            for m in self.find(&v.text, RuleSet::NoCards, false) {
+                let (s1, e1) = v.map.map(m.start, m.end);
+                let (s, e) = squeezed.map.map(s1, e1);
+                hits.push(remap(m, s, e), ".encoded");
+            }
+        }
+
+        hits.list
+            .into_iter()
+            .map(|h| Finding {
+                rule_id: format!("{}{}", h.m.rule.definition.id, h.suffix),
+                category: Category::Secret,
+                severity: h.m.severity,
+                direction: parse_direction(&h.m.rule.definition.direction),
+                span: (map[h.m.start], map[h.m.end]),
+                preview: h.m.preview,
+            })
+            .collect()
+    }
+
+    /// Matches found in decoded / rot13 / reversed variants of `text`, with
+    /// spans in `text` coordinates. Decoded variants are decoded once more
+    /// (depth 2); rot13 and reversed are applied at the top level only.
+    fn encoded<'s>(&'s self, text: &str, depth: u8, budget: &mut usize) -> Vec<SecretMatch<'s>> {
+        let mut decoded: Vec<Variant> = evasion::decode_candidates(text, budget);
+        decoded.extend(evasion::decode_percent(text, budget));
+        decoded.extend(evasion::decode_quoted_printable(text, budget));
+        decoded.extend(evasion::decode_html_entities(text));
+        decoded.extend(evasion::decode_json_unicode(text));
+        let mut out = Vec::new();
+        for v in &decoded {
+            let mut inner = self.find(&v.text, RuleSet::NoCards, false);
+            if depth < 2 {
+                inner.extend(self.encoded_decoded_only(&v.text, budget));
+            }
+            for m in inner {
+                let (s, e) = v.map.map(m.start, m.end);
+                out.push(remap(m, s, e));
+            }
+        }
+        if depth == 1 {
+            for v in [evasion::rot13(text), evasion::reversed(text)] {
+                for m in self.find(&v.text, RuleSet::Prefix, false) {
+                    let (s, e) = v.map.map(m.start, m.end);
+                    out.push(remap(m, s, e));
+                }
+            }
+        }
+        out
+    }
+
+    /// The second decoding layer: decoders only, no further nesting.
+    fn encoded_decoded_only<'s>(&'s self, text: &str, budget: &mut usize) -> Vec<SecretMatch<'s>> {
+        let mut decoded: Vec<Variant> = evasion::decode_candidates(text, budget);
+        decoded.extend(evasion::decode_percent(text, budget));
+        decoded.extend(evasion::decode_quoted_printable(text, budget));
+        decoded.extend(evasion::decode_html_entities(text));
+        decoded.extend(evasion::decode_json_unicode(text));
+        let mut out = Vec::new();
+        for v in &decoded {
+            for m in self.find(&v.text, RuleSet::NoCards, false) {
+                let (s, e) = v.map.map(m.start, m.end);
+                out.push(remap(m, s, e));
+            }
+        }
+        out
+    }
+
+    /// Run the selected secret rules over `haystack` (case-insensitively
+    /// for `ci`, prefix rules only) and return the accepted matches with
+    /// spans in haystack coordinates.
+    fn find<'s>(&'s self, haystack: &str, set: RuleSet, ci: bool) -> Vec<SecretMatch<'s>> {
+        let mut out = Vec::new();
+        for (idx, rule) in self.rules.iter().enumerate() {
+            let def = &rule.definition;
+            let selected = match set {
+                RuleSet::All => true,
+                RuleSet::NoCards => !def.luhn_validate,
+                RuleSet::Prefix => def.squeeze,
+            };
+            if !selected {
+                continue;
+            }
+            let regex = if ci {
+                self.ci[idx].as_ref()
+            } else {
+                rule.regex.as_ref()
+            };
+            let Some(regex) = regex else { continue };
+            let has_m = regex.capture_names().any(|n| n == Some("m"));
+            let has_secret = regex.capture_names().any(|n| n == Some("secret"));
+            if !has_m && !has_secret {
+                for m in regex.find_iter(haystack) {
+                    if let Some(sm) = self.accept(rule, haystack, m.start(), m.end(), None) {
+                        out.push(sm);
+                    }
+                }
+                continue;
+            }
+            for caps in regex.captures_iter(haystack) {
+                let whole = caps.get(0).expect("group 0 always matches");
+                let span = caps.name("m").unwrap_or(whole);
+                let secret = caps.name("secret").map(|s| s.as_str());
+                if let Some(sm) = self.accept(rule, haystack, span.start(), span.end(), secret) {
+                    out.push(sm);
+                }
+            }
+        }
+        out
+    }
+
+    /// Apply a rule's post-match checks (card structure + Luhn, allowlists,
+    /// character classes, placeholder downgrade) and build the match.
+    fn accept<'s>(
+        &self,
+        rule: &'s CompiledRule,
+        haystack: &str,
+        start: usize,
+        end: usize,
+        secret: Option<&str>,
+    ) -> Option<SecretMatch<'s>> {
+        let def = &rule.definition;
+        let mut end = end;
+        if def.luhn_validate {
+            // A 19-digit grouping that is not a valid PAN may be a 16-digit PAN
+            // followed by an unrelated 3-digit group: retry the leading 16.
+            let digits = strip_non_digits(&haystack[start..end]);
+            if digits.len() == 19 && !(is_plausible_pan(&digits) && luhn::is_valid_luhn(&digits)) {
+                end = start + byte_len_of_digits(&haystack[start..end], 16);
+            }
+        }
+        let matched = &haystack[start..end];
+        if def.luhn_validate {
+            // Suppress a match embedded in a longer digit run, or the
+            // fraction of a decimal number (0.5511368678711542).
+            let bytes = haystack.as_bytes();
+            let before = start > 0 && bytes[start - 1].is_ascii_digit();
+            let after = end < bytes.len() && bytes[end].is_ascii_digit();
+            let fraction = start > 1
+                && matches!(bytes[start - 1], b'.' | b',')
+                && bytes[start - 2].is_ascii_digit();
+            if before || after || fraction || inside_hex_hash(bytes, start, end) {
+                return None;
+            }
+        }
+        if is_allowlisted(matched, secret, rule) {
+            return None;
+        }
+        let digits = strip_non_digits(matched);
+        if def.luhn_validate && !(is_plausible_pan(&digits) && luhn::is_valid_luhn(&digits)) {
+            return None;
+        }
+        if def.require_uppercase && !matched.bytes().any(|b| b.is_ascii_uppercase()) {
+            return None;
+        }
+        let mut severity = parse_severity(&def.severity);
+        if def.placeholder_warn && secret.is_some_and(|s| is_placeholder(s, &self.placeholder_re)) {
+            severity = Severity::Warn;
+        }
+        let prefix = if def.luhn_validate {
+            digits.chars().take(4).collect()
+        } else {
+            def.preview_prefix.clone().unwrap_or_default()
+        };
+        Some(SecretMatch {
+            rule,
+            start,
+            end,
+            severity,
+            preview: format!("{prefix}...len={}", matched.chars().count()),
+        })
+    }
+}
+
+/// Move a match to new span coordinates (keeps rule, severity, preview).
+fn remap(m: SecretMatch<'_>, start: usize, end: usize) -> SecretMatch<'_> {
+    SecretMatch { start, end, ..m }
+}
+
+fn m_has_digit(s: &str) -> bool {
+    s.bytes().any(|b| b.is_ascii_digit())
+}
+
+/// Accepted hits. A hit is dropped when it overlaps an accepted hit of the
+/// same rule (so a rescan never repeats a direct hit), or when its rule id
+/// already has `keep` hits (the pipeline summarises the excess). Each rule's
+/// accepted spans are disjoint intervals in a `BTreeMap`, so the overlap
+/// test is one range lookup — O(log n), not a scan of all hits.
+struct Hits<'r> {
+    list: Vec<Hit<'r>>,
+    spans: HashMap<*const CompiledRule, BTreeMap<usize, usize>>,
+    counts: HashMap<(*const CompiledRule, &'static str), usize>,
+    keep: usize,
+}
+
+impl<'r> Hits<'r> {
+    fn new(keep: usize) -> Self {
+        Self {
+            list: Vec::new(),
+            spans: HashMap::new(),
+            counts: HashMap::new(),
+            keep,
+        }
+    }
+
+    fn push(&mut self, m: SecretMatch<'r>, suffix: &'static str) {
+        if m.start >= m.end {
+            return;
+        }
+        let rule: *const CompiledRule = m.rule;
+        let count = self.counts.entry((rule, suffix)).or_insert(0);
+        if *count >= self.keep {
+            return;
+        }
+        let spans = self.spans.entry(rule).or_default();
+        // Disjoint intervals sorted by start also have sorted ends, so the
+        // last interval starting before m.end is the only one to check.
+        let overlaps = spans
+            .range(..m.end)
+            .next_back()
+            .is_some_and(|(_, &end)| end > m.start);
+        if overlaps {
+            return;
+        }
+        spans.insert(m.start, m.end);
+        *count += 1;
+        self.list.push(Hit { m, suffix });
     }
 }
 
@@ -236,7 +548,7 @@ mod tests {
 
     #[test]
     fn detects_aws_key() {
-        let text = ["AKI", "AIOSFODNN7EXAMPLE"].concat();
+        let text = ["AKI", "AIOSFODNN7FAKEKEY"].concat();
         let findings = detector().detect(&text, &default_opts());
         assert_eq!(findings.len(), 1, "expected 1 finding for AWS key");
         assert_eq!(findings[0].rule_id, "secret.aws_access_key");
@@ -322,9 +634,8 @@ mod tests {
         let findings = detector().detect(&text, &default_opts());
         assert_eq!(findings.len(), 1);
         let preview = &findings[0].preview;
-        // Must be first 8 chars + "..."
-        assert_eq!(preview, "sk-ant-a...");
-        assert!(preview.len() <= 11);
+        // Only the rule's fixed prefix and the length — no key characters.
+        assert_eq!(preview, "sk-ant-...len=34");
     }
 
     #[test]
@@ -456,7 +767,7 @@ mod tests {
 
     #[test]
     fn detects_aws_asia_key() {
-        let text = ["ASI", "AIOSFODNN7EXAMPLE"].concat();
+        let text = ["ASI", "AIOSFODNN7FAKEKEY"].concat();
         let findings = detector().detect(&text, &default_opts());
         assert_eq!(findings.len(), 1, "ASIA AWS key must be blocked");
         assert_eq!(findings[0].rule_id, "secret.aws_access_key");
@@ -464,7 +775,7 @@ mod tests {
 
     #[test]
     fn detects_aws_aroa_key() {
-        let text = ["ARO", "AIOSFODNN7EXAMPLE"].concat();
+        let text = ["ARO", "AIOSFODNN7FAKEKEY"].concat();
         let findings = detector().detect(&text, &default_opts());
         assert_eq!(findings.len(), 1, "AROA AWS key must be blocked");
         assert_eq!(findings[0].rule_id, "secret.aws_access_key");
@@ -473,7 +784,7 @@ mod tests {
     #[test]
     fn detects_aws_key_variants() {
         // Adversarial variants for #8
-        let ak = ["AKI", "AIOSFODNN7EXAMPLE"].concat(); // existing AKIA (regression check)
+        let ak = ["AKI", "AIOSFODNN7FAKEKEY"].concat(); // existing AKIA (regression check)
         let asi1 = ["ASI", "AZ7ABCDEF01234567"].concat(); // ASIA with different chars
         let aro = ["ARO", "AQWERTYUIOP123456"].concat(); // AROA variant
         let asi2 = ["ASI", "AAAAABBBBCCCCDDDD"].concat(); // ASIA all-alpha
@@ -682,9 +993,9 @@ mod tests {
 
     #[test]
     fn no_fp_13_digit_number() {
-        // 13-digit number with Luhn-valid checksum must no longer trigger
-        // after narrowing {1,7} → {3,4} (13 digits = IIN:4 + 4 + 4 + 1 → final group 1 digit)
-        let text = "4222222222222"; // 13 digits, Luhn-valid Visa test range
+        // 4222222222222 is the published 13-digit Visa test number: it is
+        // allowlisted (13-digit Visa PANs are otherwise detected).
+        let text = "4222222222222";
         let findings = detector().detect(text, &default_opts());
         assert!(
             findings.is_empty(),
@@ -1079,7 +1390,7 @@ mod tests {
     #[test]
     fn blocks_fullwidth_aws_key_prefix() {
         // ＡＫＩＡ is the fullwidth form of "AKIA" — after NFKC it becomes an AWS access key prefix
-        let text = "ＡＫＩＡIOSFODNN7EXAMPLE";
+        let text = "ＡＫＩＡIOSFODNN7FAKEKEY";
         let findings = detector().detect(text, &default_opts());
         assert!(
             !findings.is_empty(),
@@ -1168,5 +1479,84 @@ mod tests {
             findings.is_empty(),
             "17-digit run must not produce a finding (digit adjacency suppression), got: {findings:?}"
         );
+    }
+
+    // --- GHSA-9mw6-v72j-p558 L1: Luhn runs on the NFKC-normalised digits ---
+
+    /// Map ASCII digits to a compatibility digit block (fullwidth, math-bold, ...).
+    fn to_digit_block(ascii: &str, zero: u32) -> String {
+        ascii
+            .chars()
+            .map(|c| {
+                c.to_digit(10)
+                    .and_then(|d| char::from_u32(zero + d))
+                    .unwrap_or(c)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn detects_fullwidth_digit_pan() {
+        let text = to_digit_block(&["4111", "111111111111"].concat(), 0xFF10);
+        let findings = detector().detect(&text, &default_opts());
+        assert_eq!(findings.len(), 1, "fullwidth PAN must be detected");
+        assert_eq!(findings[0].rule_id, "secret.card_pan");
+        assert_eq!(findings[0].span, (0, text.len()));
+    }
+
+    #[test]
+    fn detects_math_bold_digit_pan() {
+        let text = to_digit_block(&["4111 1111 ", "1111 1111"].concat(), 0x1D7CE);
+        let findings = detector().detect(&text, &default_opts());
+        assert_eq!(findings.len(), 1, "math-bold PAN must be detected");
+        assert_eq!(findings[0].rule_id, "secret.card_pan");
+    }
+
+    #[test]
+    fn allows_fullwidth_allowlisted_test_card() {
+        let text = to_digit_block(&["4242", "424242424242"].concat(), 0xFF10);
+        let findings = detector().detect(&text, &default_opts());
+        assert!(findings.is_empty(), "allowlisted card must stay allowed");
+    }
+
+    #[test]
+    fn ignores_fullwidth_luhn_invalid_number() {
+        let text = to_digit_block("4111111111111112", 0xFF10);
+        let findings = detector().detect(&text, &default_opts());
+        assert!(findings.is_empty(), "Luhn-invalid number must not match");
+    }
+
+    #[test]
+    fn ignores_fullwidth_pan_inside_longer_digit_run() {
+        let text = to_digit_block(&["9", "4111111111111111"].concat(), 0xFF10);
+        let findings = detector().detect(&text, &default_opts());
+        assert!(findings.is_empty(), "17-digit run must not match");
+    }
+
+    #[test]
+    fn retries_16_digits_when_19_digit_grouping_is_not_a_pan() {
+        // 16-digit PAN followed by an unrelated 3-digit group.
+        let text = ["4111 1111 ", "1111 1111 123"].concat();
+        let findings = detector().detect(&text, &default_opts());
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(
+            &text[findings[0].span.0..findings[0].span.1],
+            "4111 1111 1111 1111"
+        );
+    }
+
+    #[test]
+    fn ignores_decimal_fraction_digits() {
+        // The 16 fraction digits of a float are not a card number.
+        let text = ["\"cos\": 0.", "5511368678711542"].concat();
+        let findings = detector().detect(&text, &default_opts());
+        assert!(findings.is_empty(), "{findings:?}");
+    }
+
+    #[test]
+    fn ignores_digit_runs_inside_hex_hashes() {
+        let text = ["\"82238a", "4440312795762c9561d2dae0123456789abcdef0\""].concat();
+        let findings = detector().detect(&text, &default_opts());
+        assert!(findings.is_empty(), "{findings:?}");
     }
 }

@@ -1,0 +1,11 @@
+[[rules]]
+id = "control.c0c1"
+category = "control"
+severity = "block"
+direction = "both"
+pattern = "BUILTIN"
+# C0/C1 control characters except TAB, LF and CRLF: terminal escape
+# sequences (ESC[...), a bare CR (line overwrite), NUL, BEL, VT, FF, DEL,
+# and the C1 range U+0080-U+009F (incl. NEL and CSI).
+description = "Control character (C0/C1) other than tab, newline or CRLF"
+detect_mode = "builtin"
