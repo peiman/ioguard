@@ -20,6 +20,9 @@ permissions:
   contents: read
   issues: write
 
+env:
+  CKELETIN_CI_TEMP: /tmp/ioguard-ci.XXXXXXXX
+
 jobs:
   spec-drift:
     name: Detect upstream spec drift
@@ -28,6 +31,19 @@ jobs:
     if: github.repository == 'peiman/ckeletin-rust'
     runs-on: ubuntu-latest
     steps:
+      - name: Prepare job temp folder
+        shell: bash
+        run: |
+          set -eu
+          # Recover folders this user abandoned more than six hours ago.
+          # Keep recent folders and never follow links.
+          find "$(dirname "$CKELETIN_CI_TEMP")" -maxdepth 1 -type d -name 'ioguard-*' \
+            -user "$(id -un)" -mmin +360 -exec rm -rf -- {} +
+          CKELETIN_CI_TEMP=$(mktemp -d "$CKELETIN_CI_TEMP")
+          for name in CKELETIN_CI_TEMP TMPDIR TMP TEMP; do
+            echo "$name=$CKELETIN_CI_TEMP" >> "$GITHUB_ENV"
+          done
+
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
 
       - name: Read versions
@@ -72,3 +88,8 @@ jobs:
             "" \
             "_Opened automatically by the spec-drift workflow (CKSPEC-ENF-009)._")
           gh issue create --title "$TITLE" --body "$BODY"
+
+      - name: Remove job temp folder
+        if: always()
+        shell: bash
+        run: rm -rf -- "$CKELETIN_CI_TEMP"

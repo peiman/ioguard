@@ -11,16 +11,40 @@ ckeletin_version := `cat .ckeletin/VERSION`
 ckeletin_upstream_url := "https://github.com/peiman/ckeletin-rust.git"
 ckeletin_upstream_slug := "peiman/ckeletin-rust"
 
-# Show framework version and check for local modifications
+# Show framework version and check for local modifications.
+# Exits non-zero when the workspace does not compile (BROKEN) so `just check`
+# acts as a real gate. A dirty .ckeletin/ is a WARNING (not a gate failure)
+# because in CI the checkout is always clean; the warning is for local dev.
 ckeletin-health:
-    @echo "ckeletin framework v{{ckeletin_version}}"
-    @if [ -z "$(git status --porcelain .ckeletin/)" ]; then \
-        echo "Status: clean"; \
-    else \
-        echo "WARNING: .ckeletin/ has local changes (incl. added files) — next update will shadow/ignore them"; \
-        git status --porcelain .ckeletin/; \
+    #!/usr/bin/env bash
+    set -uo pipefail
+    echo "ckeletin framework v{{ckeletin_version}}"
+    if [ -z "$(git status --porcelain -- .ckeletin/ ':(exclude).ckeletin/cache')" ]; then
+        echo "Status: clean"
+    else
+        echo "WARNING: .ckeletin/ has local changes (incl. added files) — ckeletin-update will stop until they are committed. If the committed tree still differs, run: just ckeletin-update discard_local=true"
+        git status --porcelain .ckeletin/
     fi
-    @cargo check --workspace -q && echo "Workspace: compiles" || echo "Workspace: BROKEN"
+    if [ -d .ckeletin/cache ]; then
+        echo ".ckeletin/cache/ is a retired update-check stamp. Delete it: rm -rf .ckeletin/cache"
+    fi
+    # Propagate compile failure so `just check` catches a BROKEN workspace.
+    if cargo check --workspace -q; then
+        echo "Workspace: compiles"
+        # Non-fatal. Consumers inherit this recipe; `just ckeletin-update` does
+        # not replace the project Justfile, so the notice has to live here.
+        bash .ckeletin/scripts/check-framework-update.sh || true
+    else
+        echo "Workspace: BROKEN"
+        exit 1
+    fi
+
+# Prove ckeletin-health does not wait on the parent Cargo build lock.
+# A green `cargo test` is not this proof: the parent often releases
+# target/debug/.cargo-lock before the test body runs. The nested check is a
+# tiny fixture crate, so a timeout means the test is waiting on that lock.
+ckeletin-health-lock:
+    .ckeletin/scripts/test_health_build_lock.py
 
 # Show the framework version (parity with ckeletin-go's `task version`)
 ckeletin-version:
@@ -37,14 +61,33 @@ ckeletin-doctor format="text":
     EXPECTED=$(grep -E '^channel' rust-toolchain.toml 2>/dev/null | sed -E 's/.*"(.*)".*/\1/')
     MSRV=$(grep -E '^rust-version' Cargo.toml 2>/dev/null | sed -E 's/.*"(.*)".*/\1/')
     RUSTC=$(command -v rustc >/dev/null 2>&1 && rustc --version | awk '{print $2}' || echo "")
+    # rustfmt/clippy are rustup components; they are required by `just check`.
+    # Detect by running `cargo fmt --version` / `cargo clippy --version` (which
+    # succeed only when the component is installed for the active toolchain).
+    RUSTFMT=$(cargo fmt --version >/dev/null 2>&1 && printf true || printf false)
+    CLIPPY=$(cargo clippy --version >/dev/null 2>&1 && printf true || printf false)
+    # The binary's audit path: Cargo bin name plus the effective log config.
+    # Hard-coding the framework's own name checks a log the consumer never writes.
+    AUDIT_PATH=$(python3 .ckeletin/scripts/audit-log-path.py 2>/dev/null || true)
+    if [ -z "$AUDIT_PATH" ]; then
+        AUDIT_PATH="logs/app.log"
+    fi
+    AUDIT_JSON=$(python3 .ckeletin/scripts/audit-log-status.py "$AUDIT_PATH" 2>/dev/null || true)
+    if [ -z "$AUDIT_JSON" ]; then
+        AUDIT_JSON='{"path":"","writable":false}'
+    fi
+    AUDIT_WRITABLE=$(python3 -c 'import json,sys; print("yes" if json.loads(sys.stdin.read()).get("writable") else "no")' <<<"$AUDIT_JSON" 2>/dev/null || echo no)
     if [ "{{format}}" = "json" ]; then
         present() { command -v "$1" >/dev/null 2>&1 && printf true || printf false; }
-        printf '{"framework_version":"%s","toolchain":{"pinned":"%s","msrv":"%s","rustc":"%s"},"tools":{' \
+        printf '{"framework_version":"%s","toolchain":{"pinned":"%s","msrv":"%s","rustc":"%s"},' \
             "{{ckeletin_version}}" "${EXPECTED:-}" "${MSRV:-}" "${RUSTC:-}"
+        printf '"components":{"rustfmt":%s,"clippy":%s},' "$RUSTFMT" "$CLIPPY"
+        printf '"tools":{'
         printf '"cargo-deny":%s,"cargo-llvm-cov":%s,"cargo-nextest":%s,"just":%s,"gitleaks":%s,' \
             "$(present cargo-deny)" "$(present cargo-llvm-cov)" "$(present cargo-nextest)" "$(present just)" "$(present gitleaks)"
-        printf '"cargo-cyclonedx":%s,"grype":%s,"cargo-geiger":%s,"cargo-bolero":%s}}\n' \
-            "$(present cargo-cyclonedx)" "$(present grype)" "$(present cargo-geiger)" "$(present cargo-bolero)"
+        printf '"cargo-cyclonedx":%s,"grype":%s,"cargo-geiger":%s,"cargo-bolero":%s,"cargo-outdated":%s},' \
+            "$(present cargo-cyclonedx)" "$(present grype)" "$(present cargo-geiger)" "$(present cargo-bolero)" "$(present cargo-outdated)"
+        printf '"audit_log":%s}\n' "$AUDIT_JSON"
         exit 0
     fi
     echo "ckeletin framework v{{ckeletin_version}}"
@@ -54,19 +97,26 @@ ckeletin-doctor format="text":
     echo "  MSRV (Cargo.toml):            ${MSRV:-unknown}"
     echo "  Installed rustc:              ${RUSTC:-NOT FOUND (install via https://rustup.rs)}"
     echo ""
+    echo "Components (rustup):"
+    [ "$RUSTFMT" = "true" ] && echo "  rustfmt component: installed" || echo "  rustfmt component: NOT FOUND (rustup component add rustfmt)"
+    [ "$CLIPPY" = "true" ] && echo "  clippy component: installed" || echo "  clippy component: NOT FOUND (rustup component add clippy)"
+    echo ""
     echo "Tools:"
     report() { if command -v "$1" >/dev/null 2>&1; then echo "  $2: installed"; else echo "  $2: NOT FOUND ($3)"; fi; }
     report cargo-deny "cargo-deny (just check)" "required: cargo install cargo-deny --locked"
     report cargo-llvm-cov "cargo-llvm-cov (just coverage)" "required: cargo install cargo-llvm-cov --locked"
-    report cargo-nextest "cargo-nextest (just test; falls back to cargo test)" "optional: cargo install cargo-nextest --locked"
+    report cargo-nextest "cargo-nextest (not used by just test)" "optional; not the gate"
     report just "just" "required: cargo install just --locked"
     report gitleaks "gitleaks (just ckeletin-secrets, pre-commit)" "required: brew install gitleaks"
     report cargo-cyclonedx "cargo-cyclonedx (just ckeletin-sbom)" "optional: cargo install cargo-cyclonedx --locked"
     report grype "grype (just ckeletin-sbom-scan)" "optional: brew install grype"
     report cargo-geiger "cargo-geiger (just ckeletin-geiger, advisory)" "optional: cargo install cargo-geiger --locked"
     report cargo-bolero "cargo-bolero (coverage-guided fuzzing; bolero lib runs on stable)" "optional: cargo install cargo-bolero --locked"
-    if cargo fmt --version >/dev/null 2>&1; then echo "  rustfmt component: installed"; else echo "  rustfmt component: NOT FOUND (rustup component add rustfmt)"; fi
-    if cargo clippy --version >/dev/null 2>&1; then echo "  clippy component: installed"; else echo "  clippy component: NOT FOUND (rustup component add clippy)"; fi
+    report cargo-outdated "cargo-outdated (just ckeletin-outdated)" "optional: cargo install cargo-outdated --locked"
+    echo ""
+    echo "Audit log:"
+    echo "  path: ${AUDIT_PATH}"
+    echo "  writable: ${AUDIT_WRITABLE}"
     echo ""
     echo "Check for a newer framework version with: just ckeletin-check-update"
 
@@ -101,6 +151,34 @@ ckeletin-clippy:
 ckeletin-deny:
     cargo deny check
 
+# Advisories answer a question about today's database, not about the commit.
+# A historical commit cannot be made to pass an advisory that landed later.
+# Per-commit CI uses this recipe. `just check` still runs `ckeletin-deny`,
+# which includes advisories, on the tip.
+ckeletin-deny-history:
+    cargo deny check licenses bans sources
+
+# Report direct dependencies with newer published versions (informational —
+# always exits 0; it reports freshness, it does not gate the build). Mirrors
+# ckeletin-go's `task ckeletin:check:deps:outdated`, which pipes go modules
+# through go-mod-outdated -direct. Covers cargo dependencies only: the CI
+# tool pins in .github/workflows and .github/JUST_VERSION (just, cargo-deny,
+# cargo-llvm-cov, grype, ...) are a separate surface. Dependabot watches the
+# action SHAs; it does not read JUST_VERSION.
+# Install: cargo install cargo-outdated --locked.
+ckeletin-outdated:
+    #!/usr/bin/env bash
+    set -uo pipefail
+    if ! command -v cargo-outdated >/dev/null 2>&1; then
+        echo "cargo-outdated not found (informational tool). Install: cargo install cargo-outdated --locked"
+        exit 0
+    fi
+    echo "Checking direct dependencies for newer published versions..."
+    cargo outdated --root-deps-only --workspace \
+        || echo "cargo-outdated exited non-zero — informational only, not a gate."
+    echo ""
+    echo "Note: CI tool pins (.github/workflows and .github/JUST_VERSION) are not covered — review those by hand."
+
 ckeletin-check: ckeletin-fmt-check ckeletin-clippy ckeletin-deny
 
 # Scan the working tree for hardcoded secrets with gitleaks (CKSPEC-ENF-001).
@@ -116,7 +194,7 @@ ckeletin-secrets:
         echo "Error: gitleaks not found. Install: brew install gitleaks (https://github.com/gitleaks/gitleaks)"
         exit 1
     fi
-    gitleaks dir --config .ckeletin/configs/gitleaks.toml --redact --verbose
+    gitleaks dir --config "$(bash .ckeletin/scripts/gitleaks-config.sh)" --redact --verbose
 
 # Generate a CycloneDX SBOM (sbom.cdx.json) for the CLI binary's dependency
 # graph, using cargo-cyclonedx (the official OWASP CycloneDX cargo plugin).
@@ -131,8 +209,32 @@ ckeletin-sbom:
         echo "Error: cargo-cyclonedx not found. Install: cargo install cargo-cyclonedx --locked"
         exit 1
     fi
+    # Derive the bin package's name and manifest directory from cargo metadata
+    # instead of hardcoding the scaffold's crate path. This works regardless of
+    # what the consumer calls their CLI crate (ioguard-cli, chat-cli, etc.).
+    BIN_PKG=$(cargo metadata --format-version 1 --no-deps \
+        | jq -r '.packages[] | select(.targets[]? | .kind[]? == "bin") | .name' \
+        | head -1)
+    if [ -z "$BIN_PKG" ]; then
+        echo "Error: could not find a package with a bin target in this workspace." >&2
+        echo "  cargo metadata --no-deps lists no bin-target packages." >&2
+        exit 1
+    fi
+    BIN_MANIFEST_DIR=$(cargo metadata --format-version 1 --no-deps \
+        | jq -r --arg pkg "$BIN_PKG" '.packages[] | select(.name == $pkg) | .manifest_path | gsub("/Cargo.toml$"; "")')
+    echo "Bin package: $BIN_PKG (manifest dir: $BIN_MANIFEST_DIR)"
     cargo cyclonedx --format json --spec-version 1.5
-    cp crates/cli/cli.cdx.json sbom.cdx.json
+    # cargo-cyclonedx writes <package-name>.cdx.json next to each Cargo.toml.
+    SBOM_SRC="${BIN_MANIFEST_DIR}/${BIN_PKG}.cdx.json"
+    if [ ! -f "$SBOM_SRC" ]; then
+        # Defensive glob: list what was actually produced so the error is actionable.
+        FOUND=$(find crates .ckeletin -name '*.cdx.json' 2>/dev/null | tr '\n' ' ')
+        echo "Error: expected SBOM at '${SBOM_SRC}' but it was not found." >&2
+        echo "  cargo-cyclonedx produced: ${FOUND:-<nothing>}" >&2
+        echo "  Check that cargo-cyclonedx version is compatible and re-run." >&2
+        exit 1
+    fi
+    cp "$SBOM_SRC" sbom.cdx.json
     find crates .ckeletin -name '*.cdx.json' -delete
     echo "Wrote sbom.cdx.json (CycloneDX 1.5)"
 
@@ -178,109 +280,182 @@ ckeletin-geiger:
 # Add such a crate when you want continuous coverage-guided fuzzing — see
 # https://github.com/camshaft/bolero. Install: cargo install cargo-bolero --locked.
 ckeletin-fuzz:
-    cargo test --workspace --test fuzz_ping
+    #!/usr/bin/env bash
+    set -euo pipefail
+    # Discover `fuzz_*` integration tests rather than hardcoding the example
+    # target: a derived project that replaces the `ping` worked example keeps a
+    # working fuzz gate without editing this framework-owned recipe.
+    targets=$(find crates -type f -path '*/tests/fuzz_*.rs' -exec basename {} .rs ';' | sort -u)
+    if [ -z "$targets" ]; then
+        echo "no fuzz_*.rs integration tests found under crates/*/tests — nothing to fuzz"
+        exit 0
+    fi
+    for t in $targets; do
+        echo "==> cargo test --workspace --test $t"
+        cargo test --workspace --test "$t"
+    done
 
 # Check if a newer framework version is available. Pass `json` for a
-# machine-readable verdict ({"current","latest","update_available"}) — the
-# trigger signal for an autonomous maintenance loop.
+# machine-readable verdict ({"current","latest","update_available"}).
+# Availability is a newer .ckeletin/VERSION, not a string difference.
+# The comparison itself lives in scripts/check-framework-update.sh.
 ckeletin-check-update format="text":
     #!/usr/bin/env bash
-    set -euo pipefail
-    if ! git remote | grep -q ckeletin-upstream; then
-        if [ "{{format}}" = "json" ]; then
-            printf '{"error":"no_upstream_remote","hint":"git remote add ckeletin-upstream %s"}\n' "{{ckeletin_upstream_url}}"
-        else
-            echo "No upstream remote. Run: git remote add ckeletin-upstream {{ckeletin_upstream_url}}"
-        fi
-        exit 0
-    fi
-    git fetch ckeletin-upstream -q
-    LOCAL=$(cat .ckeletin/VERSION)
-    REMOTE=$(git show ckeletin-upstream/main:.ckeletin/VERSION 2>/dev/null || echo "unknown")
+    set -uo pipefail
     if [ "{{format}}" = "json" ]; then
-        AVAIL=true; [ "$LOCAL" = "$REMOTE" ] && AVAIL=false
-        printf '{"current":"%s","latest":"%s","update_available":%s}\n' "$LOCAL" "$REMOTE" "$AVAIL"
-        exit 0
-    fi
-    if [ "$LOCAL" = "$REMOTE" ]; then
-        echo "Framework is up to date (v$LOCAL)"
+        bash .ckeletin/scripts/check-framework-update.sh check json
     else
-        echo "Update available: v$LOCAL → v$REMOTE"
-        echo "Run: just ckeletin-update"
+        bash .ckeletin/scripts/check-framework-update.sh check
     fi
 
-# Update framework from upstream
-ckeletin-update version="main":
+# Update framework from upstream.
+# discard_local=true discards a committed local difference. It does not
+# discard uncommitted changes. commit=false applies the tree and prints
+# CKELETIN_UPDATE_RESULT without committing.
+ckeletin-update version="main" discard_local="false" commit="true":
     #!/usr/bin/env bash
     set -euo pipefail
-    if grep -q "{{ckeletin_upstream_slug}}" Cargo.toml; then
-        echo "This is the {{ckeletin_upstream_slug}} upstream repository itself — framework update does not apply here."
+    # just passes recipe arguments by position. A `name=value` token lands in
+    # whichever slot it was typed into, not in the parameter of that name.
+    # `just ckeletin-update v1.0.0 true false` sets all three.
+    # `just ckeletin-update discard_local=true` follows main and discards.
+    # `just ckeletin-update commit=false` follows main and does not commit.
+    REQ_VERSION="{{version}}"
+    REQ_DISCARD="{{discard_local}}"
+    REQ_COMMIT="{{commit}}"
+    for token in "$REQ_VERSION" "$REQ_DISCARD" "$REQ_COMMIT"; do
+        case "$token" in
+            discard_local=true) REQ_DISCARD=true ;;
+            commit=false) REQ_COMMIT=false ;;
+            commit=true) REQ_COMMIT=true ;;
+        esac
+    done
+    case "$REQ_VERSION" in
+        discard_local=true | commit=false | commit=true) REQ_VERSION=main ;;
+    esac
+    if [ "$REQ_DISCARD" != "true" ]; then
+        REQ_DISCARD=false
+    fi
+    if [ "$REQ_COMMIT" != "false" ]; then
+        REQ_COMMIT=true
+    fi
+    bash .ckeletin/scripts/report-hook-drift.sh
+    MARK=$(mktemp)
+    cleanup_mark() { rm -f "$MARK"; }
+    trap cleanup_mark EXIT
+    bash .ckeletin/scripts/framework-local-diff.sh update "$REQ_DISCARD" "{{ckeletin_upstream_url}}" "$MARK"
+    state=$(cat "$MARK")
+    cleanup_mark
+    trap - EXIT
+    if [ "$state" = "exempt" ]; then
         exit 0
     fi
-    if [ -n "$(git status --porcelain .ckeletin/)" ]; then
-        echo "Error: .ckeletin/ has uncommitted changes (incl. added files). Commit or revert first."
+    DISCARDED=false
+    if [ "$state" = "true" ]; then
+        DISCARDED=true
+    fi
+    # The update owns these paths and may need to roll them back.
+    if [ -n "$(git status --porcelain -- Cargo.lock .ckeletin-imported)" ]; then
+        echo "Update stopped. Preserve local changes to Cargo.lock or .ckeletin-imported before continuing." >&2
+        echo 'CKELETIN_UPDATE_RESULT={"status":"stopped","reason":"local_project_changes","committed":false,"discarded":false}'
         exit 1
     fi
-    OLD_VERSION=$(cat .ckeletin/VERSION)
+    OLD_VERSION=$(git show HEAD:.ckeletin/VERSION | tr -d '[:space:]')
+    # shellcheck source=scripts/framework-lock.sh
+    source .ckeletin/scripts/framework-lock.sh
     if ! git remote | grep -q ckeletin-upstream; then
         git remote add ckeletin-upstream {{ckeletin_upstream_url}}
     fi
-    git fetch ckeletin-upstream
-    git checkout ckeletin-upstream/{{version}} -- .ckeletin/
-    NEW_VERSION=$(cat .ckeletin/VERSION)
-    cargo generate-lockfile
-    # Tier 1: must still COMPILE. A non-compiling update is incompatible — roll
-    # back fully (the framework crate or a moved API broke the build).
-    if ! cargo check --workspace; then
-        echo "Error: workspace does not compile after update. Rolling back."
-        git checkout HEAD -- .ckeletin/
-        cargo generate-lockfile
-        printf 'CKELETIN_UPDATE_RESULT={"status":"compile_failed","from":"%s","to":"%s","committed":false,"rolled_back":true}\n' "$OLD_VERSION" "$NEW_VERSION"
-        exit 1
+    git fetch --quiet --no-tags ckeletin-upstream main:refs/remotes/ckeletin-upstream/main
+    # Resolve the ref: branch refs live under refs/remotes/ckeletin-upstream/;
+    # tags must be fetched explicitly and accessed via FETCH_HEAD.
+    if [ "$REQ_VERSION" = "main" ]; then
+        CHECKOUT_REF="ckeletin-upstream/main"
+    else
+        git fetch --quiet ckeletin-upstream "$REQ_VERSION"
+        CHECKOUT_REF="FETCH_HEAD"
     fi
-    # Tier 2: must pass the SAME gate the project runs — `just check` (clippy
-    # lints, deny, tests), NOT just `cargo check`. A release can tighten the gate
-    # (e.g. new clippy lints); auto-committing a red `just check` is what bit
-    # workhorse (2026-06-04). On failure DON'T roll back and DON'T commit: the
-    # update is left in the working tree so you can fix the new violations and
-    # commit yourself.
-    if ! just check; then
-        echo ""
-        echo "Update to v$NEW_VERSION applied to the working tree, but 'just check' fails."
-        echo "This release likely tightened a gate (e.g. clippy). Fix the violations"
-        echo "above (real fix, or a reasoned #[allow]), then commit:"
-        echo "  git add .ckeletin/ Cargo.lock && git commit -m \"chore: update ckeletin framework from v$OLD_VERSION to v$NEW_VERSION\""
-        echo "Left UNCOMMITTED (not rolled back) so you can fix forward."
-        printf 'CKELETIN_UPDATE_RESULT={"status":"check_failed","from":"%s","to":"%s","committed":false,"rolled_back":false}\n' "$OLD_VERSION" "$NEW_VERSION"
-        exit 1
+    # Only skip an exact replay. A different commit can carry the same VERSION.
+    candidate=$(git rev-parse --verify "${CHECKOUT_REF}^{commit}")
+    if [ -f .ckeletin-imported ] && [ "$(cat .ckeletin-imported)" = "$candidate" ] && \
+        git diff --quiet HEAD "$candidate" -- .ckeletin/; then
+        echo "Framework is already up to date."
+        printf 'CKELETIN_UPDATE_RESULT={"status":"up_to_date","from":"%s","to":"%s","committed":false,"rolled_back":false,"reason":null,"discarded":false}\n' \
+            "$OLD_VERSION" "$OLD_VERSION"
+        exit 0
     fi
-    echo ""
-    echo "Updated ckeletin framework: v$OLD_VERSION → v$NEW_VERSION"
-    echo ""
-    git diff HEAD -- .ckeletin/CHANGELOG.md || true
-    git add .ckeletin/ Cargo.lock
-    git commit -m "chore: update ckeletin framework from v$OLD_VERSION to v$NEW_VERSION"
-    # Final machine-readable verdict for an autonomous driver (workhorse).
-    printf 'CKELETIN_UPDATE_RESULT={"status":"updated","from":"%s","to":"%s","committed":true,"rolled_back":false}\n' "$OLD_VERSION" "$NEW_VERSION"
+    note=$(git show "${CHECKOUT_REF}:.ckeletin/UPDATE_NOTE" 2> /dev/null || true)
+    if [ -n "$(printf '%s' "$note" | tr -d '[:space:]')" ]; then
+        printf '\n%s\n' "$note"
+    fi
+    # Wholesale replacement: `git restore --source --staged --worktree` both adds
+    # new files AND deletes files absent from the source ref, matching the design
+    # doc's "replaced wholesale" promise. `git checkout <ref> -- <path>` does NOT
+    # delete files absent from the ref.
+    git restore --source="$CHECKOUT_REF" --staged --worktree -- .ckeletin/
+    refresh_framework_lock
+    # The recipe now running was loaded before the restore. Hand the gate to
+    # the imported recipe so a failure uses that release's diagnostics. The
+    # handoff starts with the framework that contains ckeletin-update-continue.
+    # The update that first installs that recipe still finishes in this shell.
+    export CKELETIN_UPDATE_OLD_VERSION="$OLD_VERSION"
+    export CKELETIN_UPDATE_DISCARDED="$DISCARDED"
+    export CKELETIN_UPDATE_COMMIT="$REQ_COMMIT"
+    export CKELETIN_UPDATE_REF="$CHECKOUT_REF"
+    if [ -z "${CKELETIN_UPDATE_CONTINUED:-}" ] && just --show ckeletin-update-continue >/dev/null 2>&1; then
+        export CKELETIN_UPDATE_CONTINUED=1
+        exec just ckeletin-update-continue
+    fi
+    # shellcheck source=scripts/update-validate.sh
+    source .ckeletin/scripts/update-validate.sh
+    run_update_validation
 
-# Preview update without applying
+# Gate for an update that already replaced `.ckeletin/`. `ckeletin-update`
+# execs this after the restore so the imported recipe reports the failure.
+ckeletin-update-continue:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    # shellcheck source=scripts/update-validate.sh
+    source .ckeletin/scripts/update-validate.sh
+    run_update_validation
+
+# Preview update without applying. A local difference is printed. Nothing is modified.
 ckeletin-update-dry-run version="main":
     #!/usr/bin/env bash
     set -euo pipefail
-    if grep -q "{{ckeletin_upstream_slug}}" Cargo.toml; then
-        echo "This is the {{ckeletin_upstream_slug}} upstream repository itself — framework update does not apply here."
+    bash .ckeletin/scripts/report-hook-drift.sh
+    MARK=$(mktemp)
+    cleanup_mark() { rm -f "$MARK"; }
+    trap cleanup_mark EXIT
+    bash .ckeletin/scripts/framework-local-diff.sh dry-run false "{{ckeletin_upstream_url}}" "$MARK"
+    state=$(cat "$MARK")
+    cleanup_mark
+    trap - EXIT
+    if [ "$state" = "exempt" ]; then
         exit 0
     fi
     if ! git remote | grep -q ckeletin-upstream; then
         git remote add ckeletin-upstream {{ckeletin_upstream_url}}
     fi
-    git fetch ckeletin-upstream
+    git fetch --quiet --no-tags ckeletin-upstream main:refs/remotes/ckeletin-upstream/main
+    # Tag resolution: branches live under refs/remotes/ckeletin-upstream/; tags
+    # must be fetched explicitly.
+    if [ "{{version}}" = "main" ]; then
+        CHECKOUT_REF="ckeletin-upstream/main"
+    else
+        git fetch --quiet ckeletin-upstream "{{version}}"
+        CHECKOUT_REF="FETCH_HEAD"
+    fi
+    note=$(git show "${CHECKOUT_REF}:.ckeletin/UPDATE_NOTE" 2> /dev/null || true)
+    if [ -n "$(printf '%s' "$note" | tr -d '[:space:]')" ]; then
+        printf '\n%s\n' "$note"
+    fi
     LOCAL=$(cat .ckeletin/VERSION)
-    REMOTE=$(git show ckeletin-upstream/{{version}}:.ckeletin/VERSION 2>/dev/null || echo "unknown")
+    REMOTE=$(git show "$CHECKOUT_REF":.ckeletin/VERSION 2>/dev/null || echo "unknown")
     echo "Current: v$LOCAL → Available: v$REMOTE"
     echo ""
     echo "Files that would change:"
-    git diff HEAD..ckeletin-upstream/{{version}} --stat -- .ckeletin/
+    git --no-pager diff --stat "HEAD..$CHECKOUT_REF" -- .ckeletin/ || true
 
 # Applies the upstream .ckeletin/ to the working tree, runs the full `just check`
 # gate, then restores your committed framework (via a trap, so restoration
@@ -291,34 +466,49 @@ ckeletin-update-dry-run version="main":
 ckeletin-update-check-compatibility version="main":
     #!/usr/bin/env bash
     set -euo pipefail
-    if grep -q "{{ckeletin_upstream_slug}}" Cargo.toml; then
-        echo "This is the {{ckeletin_upstream_slug}} upstream repository itself — framework update does not apply here."
+    bash .ckeletin/scripts/report-hook-drift.sh
+    MARK=$(mktemp)
+    cleanup_mark() { rm -f "$MARK"; }
+    trap cleanup_mark EXIT
+    bash .ckeletin/scripts/framework-local-diff.sh compatibility false "{{ckeletin_upstream_url}}" "$MARK"
+    state=$(cat "$MARK")
+    cleanup_mark
+    trap - EXIT
+    if [ "$state" = "exempt" ]; then
         exit 0
-    fi
-    if [ -n "$(git status --porcelain .ckeletin/)" ]; then
-        echo "Error: .ckeletin/ has uncommitted changes (incl. added files). Commit or revert first."
-        exit 1
     fi
     if ! git remote | grep -q ckeletin-upstream; then
         git remote add ckeletin-upstream {{ckeletin_upstream_url}}
     fi
-    git fetch ckeletin-upstream
+    git fetch --quiet --no-tags ckeletin-upstream main:refs/remotes/ckeletin-upstream/main
     if [ "{{version}}" = "main" ]; then
         CHECKOUT_REF="ckeletin-upstream/main"
     else
-        git fetch ckeletin-upstream "{{version}}"
+        git fetch --quiet ckeletin-upstream "{{version}}"
         CHECKOUT_REF="FETCH_HEAD"
     fi
     if [ -z "$(git diff --stat HEAD "$CHECKOUT_REF" -- .ckeletin/)" ]; then
         echo "Framework is already up to date — nothing to check."
         exit 0
     fi
-    # Restore the committed framework no matter how we exit. .ckeletin/ is clean
-    # (checked above), so `git checkout HEAD` is a reliable, interrupt-safe undo.
-    restore() { git checkout HEAD -- .ckeletin/ && cargo generate-lockfile; }
-    trap restore EXIT
-    git checkout "$CHECKOUT_REF" -- .ckeletin/
-    cargo generate-lockfile
+    note=$(git show "${CHECKOUT_REF}:.ckeletin/UPDATE_NOTE" 2> /dev/null || true)
+    if [ -n "$(printf '%s' "$note" | tr -d '[:space:]')" ]; then
+        printf '\n%s\n' "$note"
+    fi
+    # Keep both the user's index and the working files out of the preview.
+    # A local shared clone gives the gate normal repository metadata without
+    # copying the object store. Overlay current files, including untracked work.
+    candidate=$(git rev-parse --verify "$CHECKOUT_REF^{commit}")
+    preview=$(mktemp -d)
+    trap 'rm -rf "$preview"' EXIT
+    git clone --quiet --shared --no-checkout . "$preview/project"
+    git -C "$preview/project" read-tree HEAD
+    rsync -a --exclude='/.git' --exclude='/.ckeletin' --exclude='/target' ./ "$preview/project/"
+    # shellcheck source=scripts/framework-lock.sh
+    source .ckeletin/scripts/framework-lock.sh
+    cd "$preview/project"
+    git restore --source="$candidate" --staged --worktree -- .ckeletin/
+    refresh_framework_lock
     # Run the FULL gate (`just check`), not just `cargo check` — so this also
     # surfaces clippy/test failures a release might introduce (e.g. tightened
     # lints), giving an early warning before `just ckeletin-update` is run.
@@ -331,7 +521,7 @@ ckeletin-update-check-compatibility version="main":
         echo "Compatible — 'just check' passes against the update."
         echo ""
         echo "Changes available:"
-        git diff --stat HEAD "$CHECKOUT_REF" -- .ckeletin/
+        git diff --stat HEAD "$candidate" -- .ckeletin/
         echo ""
         echo "Run: just ckeletin-update"
     else

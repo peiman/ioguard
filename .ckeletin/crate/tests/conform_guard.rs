@@ -1,3 +1,6 @@
+// OUT-005 exception: test skip-signal writes to stderr are legitimate test-harness
+// communication (not library output). The Output struct cannot be used here.
+#![allow(clippy::print_stderr)]
 //! conform is upstream-only — it must no-op (not error) in a consumer repo.
 //!
 //! `conform` / `conform-refresh` / `conform-report` validate ckeletin-rust
@@ -103,4 +106,17 @@ fn conform_noops_in_a_consumer_repo() {
         !stderr.contains("cannot read vendored spec"),
         "conform reached the generator instead of short-circuiting.\nstderr: {stderr}"
     );
+}
+
+#[test]
+fn release_checks_the_current_spec_before_publishing() {
+    let root = std::path::PathBuf::from(workspace_root());
+    if !root.join("conformance/requirements.json").exists() {
+        return; // Consumer releases do not use the reference manifest.
+    }
+    let flow = std::fs::read_to_string(root.join(".github/workflows/release.yml")).unwrap();
+    let gate = flow.split("  publish:").next().unwrap();
+    assert!(gate.contains("if: github.repository == 'peiman/ckeletin-rust'"));
+    assert!(gate.contains("peiman/ckeletin/main/spec/requirements.json"));
+    assert!(gate.contains("cmp conformance/requirements.json -"));
 }

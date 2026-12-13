@@ -21,6 +21,7 @@ permissions:
   contents: read
 
 env:
+  CKELETIN_CI_TEMP: /tmp/ioguard-ci.XXXXXXXX
   CARGO_TERM_COLOR: always
 
 jobs:
@@ -28,6 +29,19 @@ jobs:
     name: Conformance gate
     runs-on: ubuntu-latest
     steps:
+      - name: Prepare job temp folder
+        shell: bash
+        run: |
+          set -eu
+          # Recover folders this user abandoned more than six hours ago.
+          # Keep recent folders and never follow links.
+          find "$(dirname "$CKELETIN_CI_TEMP")" -maxdepth 1 -type d -name 'ioguard-*' \
+            -user "$(id -un)" -mmin +360 -exec rm -rf -- {} +
+          CKELETIN_CI_TEMP=$(mktemp -d "$CKELETIN_CI_TEMP")
+          for name in CKELETIN_CI_TEMP TMPDIR TMP TEMP; do
+            echo "$name=$CKELETIN_CI_TEMP" >> "$GITHUB_ENV"
+          done
+
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
 
       # Pinned to match rust-toolchain.toml so trybuild snapshots stay stable.
@@ -36,7 +50,14 @@ jobs:
           toolchain: 1.96.0
 
       - name: Install just
-        run: cargo install just --version 1.50.0 --locked
+        run: cargo install just --version "$(cat .github/JUST_VERSION)" --locked
+
+      - name: Verify the reference manifest against the current spec
+        if: github.repository == 'peiman/ckeletin-rust'
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 https://raw.githubusercontent.com/peiman/ckeletin/main/spec/requirements.json | cmp conformance/requirements.json -
 
       - name: Conformance gate (must be green to release)
         run: just conform
@@ -70,6 +91,11 @@ jobs:
           fi
           echo "OK: tag matches package version."
 
+      - name: Remove job temp folder
+        if: always()
+        shell: bash
+        run: rm -rf -- "$CKELETIN_CI_TEMP"
+
   publish:
     name: Publish release
     needs: conform
@@ -79,6 +105,19 @@ jobs:
       id-token: write # required to sign the build-provenance attestation (OIDC)
       attestations: write # required to store the attestation
     steps:
+      - name: Prepare job temp folder
+        shell: bash
+        run: |
+          set -eu
+          # Recover folders this user abandoned more than six hours ago.
+          # Keep recent folders and never follow links.
+          find "$(dirname "$CKELETIN_CI_TEMP")" -maxdepth 1 -type d -name 'ioguard-*' \
+            -user "$(id -un)" -mmin +360 -exec rm -rf -- {} +
+          CKELETIN_CI_TEMP=$(mktemp -d "$CKELETIN_CI_TEMP")
+          for name in CKELETIN_CI_TEMP TMPDIR TMP TEMP; do
+            echo "$name=$CKELETIN_CI_TEMP" >> "$GITHUB_ENV"
+          done
+
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
 
       # Pinned to match rust-toolchain.toml so trybuild snapshots stay stable.
@@ -133,3 +172,8 @@ jobs:
             "target/release/${BIN}" \
             "target/release/${BIN}.sha256" \
             "crates/ioguard-core/data/LICENSE-UNICODE"
+
+      - name: Remove job temp folder
+        if: always()
+        shell: bash
+        run: rm -rf -- "$CKELETIN_CI_TEMP"

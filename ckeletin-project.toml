@@ -1,0 +1,18 @@
+# The CLI and the FFI are both entry points into the same core.
+[layers]
+domain = ["crates/ioguard-core"]
+cli = ["crates/ioguard-cli", "crates/ioguard-ffi"]
+
+[allowlists]
+# Parsing and serialization, typed diagnostics, regex and Unicode data.
+domain = [
+    "icu_properties", "icu_properties_data", "regex", "serde", "serde_json",
+    "thiserror", "toml", "unicode-normalization", "unicode-security",
+]
+
+# This application has no trybuild snapshots. The dependency allowlist above
+# still checks the core and its separation from the entry points.
+[violation_tests]
+enabled = false
+
+[defaults]
