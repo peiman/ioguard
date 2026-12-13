@@ -3,6 +3,12 @@
 All notable changes to ioguard are documented here. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com); versions follow [SemVer](https://semver.org).
 
+## [Unreleased]
+
+### Changed
+
+- Updated the build framework to 0.2.41 and declared the core dependency allowlist outside the replaceable tree.
+
 ## [0.2.0] - 2026-11-04
 
 A security-hardening release. It closes detection gaps, makes every error fail closed,

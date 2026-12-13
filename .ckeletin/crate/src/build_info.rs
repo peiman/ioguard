@@ -15,7 +15,7 @@
 //! it is an adopter-specific policy, not part of the shared build-identity
 //! contract (ckeletin-go keeps its equivalent in a separate `doctor` command).
 
-use serde::Serialize;
+use serde::ser::{Serialize, SerializeStruct, Serializer};
 use std::fmt;
 
 /// Placeholder for a field that could not be resolved at build time — an honest
@@ -23,7 +23,7 @@ use std::fmt;
 pub const UNKNOWN: &str = "unknown";
 
 /// Build identity baked into the binary at compile time.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BuildInfo {
     /// Semantic version (from `CARGO_PKG_VERSION`).
     pub version: String,
@@ -37,6 +37,23 @@ pub struct BuildInfo {
     /// from one atomic git read so cleanliness is never claimed for an unknown
     /// commit (see the scaffold's `version::split_commit_dirty`).
     pub dirty: bool,
+}
+
+// Keep the public bool for existing callers, but never claim a clean tree
+// in the machine-readable output when no commit could be resolved.
+impl Serialize for BuildInfo {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut state = serializer.serialize_struct("BuildInfo", 4)?;
+        state.serialize_field("version", &self.version)?;
+        state.serialize_field("commit", &self.commit)?;
+        state.serialize_field("date", &self.date)?;
+        if self.commit == UNKNOWN {
+            state.serialize_field("dirty", UNKNOWN)?;
+        } else {
+            state.serialize_field("dirty", &self.dirty)?;
+        }
+        state.end()
+    }
 }
 
 impl BuildInfo {
@@ -111,6 +128,7 @@ mod tests {
         // through verbatim — never dropped or special-cased into a real-looking line.
         let info = BuildInfo::new("0.1.0", UNKNOWN, UNKNOWN, false);
         assert_eq!(info.version_line(), "0.1.0, commit unknown, built unknown");
+        assert_eq!(serde_json::to_value(&info).unwrap()["dirty"], UNKNOWN);
     }
 
     #[test]
